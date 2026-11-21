@@ -17,7 +17,7 @@
     ],
     "original_file": "0A023A45.ogg",
     "text": "Mit seinem letzten Atemzug wetterte er gegen Gondor, brachte Schande über sein Volk.",
-    "audio_file": "de\\dead\\dead_1.ogg"
+    "audio_file": "de/dead/dead_1.ogg"
   },
   {
     "voice_id": "dead_2",
@@ -35,7 +35,7 @@
     ],
     "original_file": "0A023995.ogg",
     "text": "Ich allein bin der Geheimnisse Thuringwarts würdig.",
-    "audio_file": "de\\dead\\dead_2.ogg"
+    "audio_file": "de/dead/dead_2.ogg"
   },
   {
     "voice_id": "dead_3",
@@ -53,7 +53,7 @@
     ],
     "original_file": "0A0298CF.ogg",
     "text": "Nach Rudauers letzter Niederlage brauchten die Armeen des Hexenkönigs Zeit, um sich zu erholen.",
-    "audio_file": "de\\dead\\dead_3.ogg"
+    "audio_file": "de/dead/dead_3.ogg"
   },
   {
     "voice_id": "dead_4",
@@ -71,7 +71,7 @@
     ],
     "original_file": "0A02960E.ogg",
     "text": "Als er Dol Ernil endlich erreichte, war Prinz Ostiers Feste nur noch eine Ruine.",
-    "audio_file": "de\\dead\\dead_4.ogg"
+    "audio_file": "de/dead/dead_4.ogg"
   },
   {
     "voice_id": "dead_5",
@@ -92,7 +92,7 @@
     ],
     "original_file": "0A023A2E.ogg",
     "text": "Ich fühle meine Gebeine. Sie sind in der Nähe.",
-    "audio_file": "de\\dead\\dead_5.ogg"
+    "audio_file": "de/dead/dead_5.ogg"
   },
   {
     "voice_id": "dead_6",
@@ -110,7 +110,7 @@
     ],
     "original_file": "0A0247B5.ogg",
     "text": "Ich spüre, wie meine Verbindung zu dieser Welt nachlässt. Aber noch kann ich diesen Ort nicht verlassen.",
-    "audio_file": "de\\dead\\dead_6.ogg"
+    "audio_file": "de/dead/dead_6.ogg"
   },
   {
     "voice_id": "dwarf_female_1",
@@ -130,7 +130,7 @@
     ],
     "original_file": "0A028A59.ogg",
     "text": "Habt ihr im Krieg mitgekämpft? Er scheint immer noch weiter zu gehen.",
-    "audio_file": "de\\dwarf_female\\dwarf_female_1.ogg"
+    "audio_file": "de/dwarf_female/dwarf_female_1.ogg"
   },
   {
     "voice_id": "dwarf_female_2",
@@ -152,7 +152,7 @@
     ],
     "original_file": "0A02B661.ogg",
     "text": "Hättet ihr einen kurzen Moment? Ich hätte da ein kleines Problem.",
-    "audio_file": "de\\dwarf_female\\dwarf_female_2.ogg"
+    "audio_file": "de/dwarf_female/dwarf_female_2.ogg"
   },
   {
     "voice_id": "dwarf_female_3",
@@ -172,7 +172,7 @@
     ],
     "original_file": "0A02863D.ogg",
     "text": "Wir müssen den Dieb verhören. Und das geht nur, wenn er am Leben bleibt.",
-    "audio_file": "de\\dwarf_female\\dwarf_female_3.ogg"
+    "audio_file": "de/dwarf_female/dwarf_female_3.ogg"
   },
   {
     "voice_id": "dwarf_female_4",
@@ -203,7 +203,7 @@
     ],
     "original_file": "0A02CEB3.ogg",
     "text": "Mein Enkel spricht in den höchsten Tönen von euch.",
-    "audio_file": "de\\dwarf_female\\dwarf_female_4.ogg"
+    "audio_file": "de/dwarf_female/dwarf_female_4.ogg"
   },
   {
     "voice_id": "dwarf_female_5",
@@ -224,7 +224,7 @@
     ],
     "original_file": "0A02A8A1.ogg",
     "text": "Seid gegrüßt, Fremdling. Ihr kommt gerade recht. Ich wollte just eine Nachricht schicken, denn hier ist eine Mauer halb eingestürzt.",
-    "audio_file": "de\\dwarf_female\\dwarf_female_5.ogg"
+    "audio_file": "de/dwarf_female/dwarf_female_5.ogg"
   },
   {
     "voice_id": "dwarf_male_1",
@@ -250,7 +250,7 @@
     ],
     "original_file": "0A024687.ogg",
     "text": "Ich will weder König Thorin noch seinen Sohn enttäuschen. Ich hoffe, das werde ich auch nicht.",
-    "audio_file": "de\\dwarf_male\\dwarf_male_1.ogg"
+    "audio_file": "de/dwarf_male/dwarf_male_1.ogg"
   },
   {
     "voice_id": "dwarf_male_2",
@@ -270,7 +270,7 @@
     ],
     "original_file": "0A02B6E5.ogg",
     "text": "Ihr werdet von Tag zu Tag beeindruckender. Muss ich euch von jetzt an im Auge behalten?",
-    "audio_file": "de\\dwarf_male\\dwarf_male_2.ogg"
+    "audio_file": "de/dwarf_male/dwarf_male_2.ogg"
   },
   {
     "voice_id": "dwarf_male_3",
@@ -292,7 +292,7 @@
     ],
     "original_file": "0A01ECF0.ogg",
     "text": "Keiner dieser Vorschläge scheint wirklich gut zu mir zu passen.",
-    "audio_file": "de\\dwarf_male\\dwarf_male_3.ogg"
+    "audio_file": "de/dwarf_male/dwarf_male_3.ogg"
   },
   {
     "voice_id": "dwarf_male_4",
@@ -312,7 +312,7 @@
     ],
     "original_file": "0A01524E.ogg",
     "text": "Sucht jene Orte auf und achtet darauf, ob ihr wie meine Männer diese wachsame Präsenz spürt.",
-    "audio_file": "de\\dwarf_male\\dwarf_male_4.ogg"
+    "audio_file": "de/dwarf_male/dwarf_male_4.ogg"
   },
   {
     "voice_id": "dwarf_male_5",
@@ -351,7 +351,7 @@
     ],
     "original_file": "0A0288CE.ogg",
     "text": "Die Bruchstücke ergeben eine Karte, die zur Quelle der Kristalle führt.",
-    "audio_file": "de\\dwarf_male\\dwarf_male_5.ogg"
+    "audio_file": "de/dwarf_male/dwarf_male_5.ogg"
   },
   {
     "voice_id": "dwarf_male_6",
@@ -371,7 +371,7 @@
     ],
     "original_file": "0A0235F5.ogg",
     "text": "Ich verstehe nicht, wie ihr das essen könnt. Selbst die Ratten schmecken besser.",
-    "audio_file": "de\\dwarf_male\\dwarf_male_6.ogg"
+    "audio_file": "de/dwarf_male/dwarf_male_6.ogg"
   },
   {
     "voice_id": "dwarf_male_7",
@@ -389,7 +389,7 @@
     ],
     "original_file": "0A020258.ogg",
     "text": "König Thorin wurde verraten. Aber nicht nur er. Durins Volk wurde als Ganzes beleidigt.",
-    "audio_file": "de\\dwarf_male\\dwarf_male_7.ogg"
+    "audio_file": "de/dwarf_male/dwarf_male_7.ogg"
   },
   {
     "voice_id": "dwarf_male_8",
@@ -418,7 +418,7 @@
     ],
     "original_file": "0A023E17.ogg",
     "text": "Danke für eure Hilfe bei unseren Untersuchungen.",
-    "audio_file": "de\\dwarf_male\\dwarf_male_8.ogg"
+    "audio_file": "de/dwarf_male/dwarf_male_8.ogg"
   },
   {
     "voice_id": "dwarf_male_9",
@@ -464,7 +464,7 @@
     ],
     "original_file": "0A024C31.ogg",
     "text": "Ich habe mich danach gesehnt, unter diesen Bögen und auf diesen Brücken zu stehen.",
-    "audio_file": "de\\dwarf_male\\dwarf_male_9.ogg"
+    "audio_file": "de/dwarf_male/dwarf_male_9.ogg"
   },
   {
     "voice_id": "dwarf_male_10",
@@ -507,7 +507,7 @@
     ],
     "original_file": "0A023E2C.ogg",
     "text": "Sie kannten das Risiko, als sie von Skarhalt aus aufbrachen, genau wie wir.",
-    "audio_file": "de\\dwarf_male\\dwarf_male_10.ogg"
+    "audio_file": "de/dwarf_male/dwarf_male_10.ogg"
   },
   {
     "voice_id": "dwarf_male_11",
@@ -527,7 +527,7 @@
     ],
     "original_file": "0A01FFFE.ogg",
     "text": "Wir kümmern uns erst um meine Angelegenheit, dann um eure.",
-    "audio_file": "de\\dwarf_male\\dwarf_male_11.ogg"
+    "audio_file": "de/dwarf_male/dwarf_male_11.ogg"
   },
   {
     "voice_id": "dwarf_male_12",
@@ -549,7 +549,7 @@
     ],
     "original_file": "0A024715.ogg",
     "text": "Oh, diese Karte ist recht gut gemacht, was Kunstfertigkeit und Wissen angehen.",
-    "audio_file": "de\\dwarf_male\\dwarf_male_12.ogg"
+    "audio_file": "de/dwarf_male/dwarf_male_12.ogg"
   },
   {
     "voice_id": "dwarf_male_13",
@@ -576,7 +576,7 @@
     ],
     "original_file": "0A022D71.ogg",
     "text": "Dorin verfolgte diese Verräter ganz allein. Jetzt ist er womöglich in Gefahr.",
-    "audio_file": "de\\dwarf_male\\dwarf_male_13.ogg"
+    "audio_file": "de/dwarf_male/dwarf_male_13.ogg"
   },
   {
     "voice_id": "dwarf_male_14",
@@ -602,7 +602,7 @@
     ],
     "original_file": "0A022EA9.ogg",
     "text": "Dass diese Kammer so lange unentdeckt blieb, versetzt mich in Erstaunen.",
-    "audio_file": "de\\dwarf_male\\dwarf_male_14.ogg"
+    "audio_file": "de/dwarf_male/dwarf_male_14.ogg"
   },
   {
     "voice_id": "dwarf_male_15",
@@ -620,7 +620,7 @@
     ],
     "original_file": "0A0248E4.ogg",
     "text": "Mein Herz ist schwer. Ich wünschte, es wäre nicht so weit gekommen.",
-    "audio_file": "de\\dwarf_male\\dwarf_male_15.ogg"
+    "audio_file": "de/dwarf_male/dwarf_male_15.ogg"
   },
   {
     "voice_id": "dwarf_male_16",
@@ -647,7 +647,7 @@
     ],
     "original_file": "0A02B79D.ogg",
     "text": "Ich danke euch. Wenn diese Spinnen noch näher gekommen wären, hätten sie vielleicht unser Lager überrannt.",
-    "audio_file": "de\\dwarf_male\\dwarf_male_16.ogg"
+    "audio_file": "de/dwarf_male/dwarf_male_16.ogg"
   },
   {
     "voice_id": "dwarf_male_17",
@@ -665,7 +665,7 @@
     ],
     "original_file": "0A024A4F.ogg",
     "text": "Der Feind erzittert, wenn er sich unseren Mauern nähert.",
-    "audio_file": "de\\dwarf_male\\dwarf_male_17.ogg"
+    "audio_file": "de/dwarf_male/dwarf_male_17.ogg"
   },
   {
     "voice_id": "dwarf_male_18",
@@ -751,7 +751,7 @@
     ],
     "original_file": "0A023DB7.ogg",
     "text": "Diese Kammer muss etwas mit dem geheimen Stein zu tun haben.",
-    "audio_file": "de\\dwarf_male\\dwarf_male_18.ogg"
+    "audio_file": "de/dwarf_male/dwarf_male_18.ogg"
   },
   {
     "voice_id": "dwarf_male_19",
@@ -783,7 +783,7 @@
     ],
     "original_file": "0A02035A.ogg",
     "text": "Ich begreife nicht, wie Rogrin seine Gefährten angreifen konnte.",
-    "audio_file": "de\\dwarf_male\\dwarf_male_19.ogg"
+    "audio_file": "de/dwarf_male/dwarf_male_19.ogg"
   },
   {
     "voice_id": "dwarf_male_20",
@@ -801,7 +801,7 @@
     ],
     "original_file": "0A02C7C3.ogg",
     "text": "Gewiss. Ich bin primär für das Öffnen der Türen zuständig. Im Grunde.",
-    "audio_file": "de\\dwarf_male\\dwarf_male_20.ogg"
+    "audio_file": "de/dwarf_male/dwarf_male_20.ogg"
   },
   {
     "voice_id": "dwarf_male_21",
@@ -819,7 +819,7 @@
     ],
     "original_file": "0A023DEA.ogg",
     "text": "Es ist an der Zeit, die Reise zur großen Feste aus der Geschichte meines Volkes anzutreten.",
-    "audio_file": "de\\dwarf_male\\dwarf_male_21.ogg"
+    "audio_file": "de/dwarf_male/dwarf_male_21.ogg"
   },
   {
     "voice_id": "dwarf_male_22",
@@ -849,7 +849,7 @@
     ],
     "original_file": "0A022F3F.ogg",
     "text": "Achtet auf euren Freund und sorgt dafür, dass er sich nicht lächerlich macht.",
-    "audio_file": "de\\dwarf_male\\dwarf_male_22.ogg"
+    "audio_file": "de/dwarf_male/dwarf_male_22.ogg"
   },
   {
     "voice_id": "dwarf_male_23",
@@ -913,7 +913,7 @@
     ],
     "original_file": "0A028C4A.ogg",
     "text": "Wir müssen den Kultisten folgen und ihnen klar machen, dass sie hier nicht willkommen sind.",
-    "audio_file": "de\\dwarf_male\\dwarf_male_23.ogg"
+    "audio_file": "de/dwarf_male/dwarf_male_23.ogg"
   },
   {
     "voice_id": "dwarf_male_24",
@@ -935,7 +935,7 @@
     ],
     "original_file": "0A0286F0.ogg",
     "text": "Mein Traum endet, Durin. Ich werde nicht mehr zusehen.",
-    "audio_file": "de\\dwarf_male\\dwarf_male_24.ogg"
+    "audio_file": "de/dwarf_male/dwarf_male_24.ogg"
   },
   {
     "voice_id": "dwarf_male_25",
@@ -961,7 +961,7 @@
     ],
     "original_file": "0A01EE7A.ogg",
     "text": "So einen habe ich gesehen. Er hat mich niedergeschlagen, mir meine Axt gestohlen.",
-    "audio_file": "de\\dwarf_male\\dwarf_male_25.ogg"
+    "audio_file": "de/dwarf_male/dwarf_male_25.ogg"
   },
   {
     "voice_id": "dwarf_male_26",
@@ -981,7 +981,7 @@
     ],
     "original_file": "0A02946A.ogg",
     "text": "Über diesen Tag wird man noch viele Lieder singen. Endlich ist Trimiel Frostherz tot und der Gunderbart gehört wieder uns.",
-    "audio_file": "de\\dwarf_male\\dwarf_male_26.ogg"
+    "audio_file": "de/dwarf_male/dwarf_male_26.ogg"
   },
   {
     "voice_id": "dwarf_male_27",
@@ -1030,7 +1030,7 @@
     ],
     "original_file": "0A0202B8.ogg",
     "text": "Ich habe gehört, dass König Thorin eine Aufgabe für euch hat.",
-    "audio_file": "de\\dwarf_male\\dwarf_male_27.ogg"
+    "audio_file": "de/dwarf_male/dwarf_male_27.ogg"
   },
   {
     "voice_id": "dwarf_male_28",
@@ -1076,7 +1076,7 @@
     ],
     "original_file": "0A024692.ogg",
     "text": "Eure Anstrengungen haben geschafft, was wir nur zu hoffen wagten. Ihr habt das Kriegsglück zu unseren Gunsten gewendet.",
-    "audio_file": "de\\dwarf_male\\dwarf_male_28.ogg"
+    "audio_file": "de/dwarf_male/dwarf_male_28.ogg"
   },
   {
     "voice_id": "dwarf_male_29",
@@ -1096,7 +1096,7 @@
     ],
     "original_file": "0A02B79E.ogg",
     "text": "Als ich Biruk zum letzten Mal gesehen habe, hat er sich gerade das schwarze Brett angeschaut. Vielleicht ist ihm da ja etwas ins Auge gesprungen.",
-    "audio_file": "de\\dwarf_male\\dwarf_male_29.ogg"
+    "audio_file": "de/dwarf_male/dwarf_male_29.ogg"
   },
   {
     "voice_id": "dwarf_male_30",
@@ -1116,7 +1116,7 @@
     ],
     "original_file": "0A020E0A.ogg",
     "text": "Der Mörder muss einer der Anwesenden sein.",
-    "audio_file": "de\\dwarf_male\\dwarf_male_30.ogg"
+    "audio_file": "de/dwarf_male/dwarf_male_30.ogg"
   },
   {
     "voice_id": "dwarf_male_31",
@@ -1138,7 +1138,7 @@
     ],
     "original_file": "0A028BD3.ogg",
     "text": "Ja, ich bin mit der Übersetzung fertig. Was ich auf diesen Seiten erfahren habe, ist nicht gerade erfreulich.",
-    "audio_file": "de\\dwarf_male\\dwarf_male_31.ogg"
+    "audio_file": "de/dwarf_male/dwarf_male_31.ogg"
   },
   {
     "voice_id": "dwarf_male_32",
@@ -1156,7 +1156,7 @@
     ],
     "original_file": "0A02855B.ogg",
     "text": "So viele Tote. So viele Verwundete.",
-    "audio_file": "de\\dwarf_male\\dwarf_male_32.ogg"
+    "audio_file": "de/dwarf_male/dwarf_male_32.ogg"
   },
   {
     "voice_id": "elf_female_1",
@@ -1180,7 +1180,7 @@
     ],
     "original_file": "0A016678.ogg",
     "text": "Findet und erschlagt Orks entlang des Flusses. Tut es für jene, die wir verloren haben.",
-    "audio_file": "de\\elf_female\\elf_female_1.ogg"
+    "audio_file": "de/elf_female/elf_female_1.ogg"
   },
   {
     "voice_id": "elf_female_2",
@@ -1230,7 +1230,7 @@
     ],
     "original_file": "0A02BE24.ogg",
     "text": "Am meisten sorgt mich eure Beschreibung des Glasfläschchens, das Nakasi bei sich trug.",
-    "audio_file": "de\\elf_female\\elf_female_2.ogg"
+    "audio_file": "de/elf_female/elf_female_2.ogg"
   },
   {
     "voice_id": "elf_female_3",
@@ -1267,7 +1267,7 @@
     ],
     "original_file": "0A0297BA.ogg",
     "text": "Das habt ihr gut gemacht. Dieser Trank sollte ausreichen, um die Verderbtheit vorerst zurückzuhalten.",
-    "audio_file": "de\\elf_female\\elf_female_3.ogg"
+    "audio_file": "de/elf_female/elf_female_3.ogg"
   },
   {
     "voice_id": "elf_female_4",
@@ -1285,7 +1285,7 @@
     ],
     "original_file": "0A02D0F2.ogg",
     "text": "Ich habe gesehen, was ich hier in Kakidor sehen wollte. Jetzt wird es Zeit, weiterzuziehen.",
-    "audio_file": "de\\elf_female\\elf_female_4.ogg"
+    "audio_file": "de/elf_female/elf_female_4.ogg"
   },
   {
     "voice_id": "elf_female_5",
@@ -1315,7 +1315,7 @@
     ],
     "original_file": "0A02CD88.ogg",
     "text": "Nun, ich weiß nicht, was das bedeutet, aber es stinkt fürchterlich.",
-    "audio_file": "de\\elf_female\\elf_female_5.ogg"
+    "audio_file": "de/elf_female/elf_female_5.ogg"
   },
   {
     "voice_id": "elf_female_6",
@@ -1335,7 +1335,7 @@
     ],
     "original_file": "0A02D5EC.ogg",
     "text": "Die Kluft, die wir auf dem Weg von Gorgoroth hierher durchquert haben, scheint erst kürzlich entstanden zu sein.",
-    "audio_file": "de\\elf_female\\elf_female_6.ogg"
+    "audio_file": "de/elf_female/elf_female_6.ogg"
   },
   {
     "voice_id": "elf_female_7",
@@ -1388,7 +1388,7 @@
     ],
     "original_file": "0A020008.ogg",
     "text": "Die Bewohner dieser Stadt waren gastfreundlich, aber auch zurückhaltend.",
-    "audio_file": "de\\elf_female\\elf_female_7.ogg"
+    "audio_file": "de/elf_female/elf_female_7.ogg"
   },
   {
     "voice_id": "elf_female_8",
@@ -1411,7 +1411,7 @@
     ],
     "original_file": "0A029789.ogg",
     "text": "Ihr habt bei einem der Uruk-Hai einen Bericht gefunden? Was stand darin?",
-    "audio_file": "de\\elf_female\\elf_female_8.ogg"
+    "audio_file": "de/elf_female/elf_female_8.ogg"
   },
   {
     "voice_id": "elf_female_9",
@@ -1430,7 +1430,7 @@
     ],
     "original_file": "0A01C6EF.ogg",
     "text": "Eines Tages werde ich die Orks zur Strecke bringen, die dafür verantwortlich sind. Eines Tages.",
-    "audio_file": "de\\elf_female\\elf_female_9.ogg"
+    "audio_file": "de/elf_female/elf_female_9.ogg"
   },
   {
     "voice_id": "elf_female_10",
@@ -1457,7 +1457,7 @@
     ],
     "original_file": "0A02017E.ogg",
     "text": "Helft den Verwundeten auf dem Schlachtfeld und hoffen wir gemeinsam, dass das Bündnis rechtzeitig eintrifft, um die Truppen des Feindes zurückzuschlagen.",
-    "audio_file": "de\\elf_female\\elf_female_10.ogg"
+    "audio_file": "de/elf_female/elf_female_10.ogg"
   },
   {
     "voice_id": "elf_female_11",
@@ -1475,7 +1475,7 @@
     ],
     "original_file": "0A0244F0.ogg",
     "text": "Wir wissen jetzt, wo Gorga sich aufhält. Schlagen wir zu, bevor er uns entwischen kann.",
-    "audio_file": "de\\elf_female\\elf_female_11.ogg"
+    "audio_file": "de/elf_female/elf_female_11.ogg"
   },
   {
     "voice_id": "elf_male_1",
@@ -1493,7 +1493,7 @@
     ],
     "original_file": "0A023773.ogg",
     "text": "Diese Berichte bereiten mir Sorgen. Ich weiß auch nicht, warum.",
-    "audio_file": "de\\elf_male\\elf_male_1.ogg"
+    "audio_file": "de/elf_male/elf_male_1.ogg"
   },
   {
     "voice_id": "elf_male_2",
@@ -1533,7 +1533,7 @@
     ],
     "original_file": "0A02CE77.ogg",
     "text": "Wir sollten diesen Weg nicht ohne Verbündete an unserer Seite einschlagen.",
-    "audio_file": "de\\elf_male\\elf_male_2.ogg"
+    "audio_file": "de/elf_male/elf_male_2.ogg"
   },
   {
     "voice_id": "elf_male_3",
@@ -1552,7 +1552,7 @@
     ],
     "original_file": "0A02D946.ogg",
     "text": "Was ihr sagt, erfüllt mich mit großer Hoffnung für die Zukunft.",
-    "audio_file": "de\\elf_male\\elf_male_3.ogg"
+    "audio_file": "de/elf_male/elf_male_3.ogg"
   },
   {
     "voice_id": "elf_male_4",
@@ -1581,7 +1581,7 @@
     ],
     "original_file": "0A02D388.ogg",
     "text": "Danke. Nicht nur dafür, sondern für alles.",
-    "audio_file": "de\\elf_male\\elf_male_4.ogg"
+    "audio_file": "de/elf_male/elf_male_4.ogg"
   },
   {
     "voice_id": "elf_male_5",
@@ -1599,7 +1599,7 @@
     ],
     "original_file": "0A02D8AC.ogg",
     "text": "Ah, da seid ihr ja. Ich habe Neuigkeiten zu Elogor.",
-    "audio_file": "de\\elf_male\\elf_male_5.ogg"
+    "audio_file": "de/elf_male/elf_male_5.ogg"
   },
   {
     "voice_id": "elf_male_6",
@@ -1633,7 +1633,7 @@
     ],
     "original_file": "0A020E5B.ogg",
     "text": "Findet das Geheimnis des düsteren Flügels heraus und kommt dann zurück.",
-    "audio_file": "de\\elf_male\\elf_male_6.ogg"
+    "audio_file": "de/elf_male/elf_male_6.ogg"
   },
   {
     "voice_id": "elf_male_7",
@@ -1659,7 +1659,7 @@
     ],
     "original_file": "0A0240FD.ogg",
     "text": "Werden es die Gondorer gutheißen, dass ihr König Arwen und Domiel heiratet?",
-    "audio_file": "de\\elf_male\\elf_male_7.ogg"
+    "audio_file": "de/elf_male/elf_male_7.ogg"
   },
   {
     "voice_id": "elf_male_8",
@@ -1695,7 +1695,7 @@
     ],
     "original_file": "0A01C6E3.ogg",
     "text": "Wir haben die Saat zu Nurzums Niederlage ausgesät. Jetzt müssen wir nur noch warten, bis sie endlich blüht.",
-    "audio_file": "de\\elf_male\\elf_male_8.ogg"
+    "audio_file": "de/elf_male/elf_male_8.ogg"
   },
   {
     "voice_id": "elf_male_9",
@@ -1747,7 +1747,7 @@
     ],
     "original_file": "0A020161.ogg",
     "text": "Ich habe mir Zeit für euch genommen. Kommt, erzählt mir von den Ereignissen im Osten.",
-    "audio_file": "de\\elf_male\\elf_male_9.ogg"
+    "audio_file": "de/elf_male/elf_male_9.ogg"
   },
   {
     "voice_id": "elf_male_10",
@@ -1767,7 +1767,7 @@
     ],
     "original_file": "0A0120CB.ogg",
     "text": "Diese Blätter können zerrieben werden, um ein starkes Heilmittel herzustellen.",
-    "audio_file": "de\\elf_male\\elf_male_10.ogg"
+    "audio_file": "de/elf_male/elf_male_10.ogg"
   },
   {
     "voice_id": "elf_male_11",
@@ -1788,7 +1788,7 @@
     ],
     "original_file": "0A02ADBE.ogg",
     "text": "Anstelle von Korsaren habe ich nur Billwisse gefunden.",
-    "audio_file": "de\\elf_male\\elf_male_11.ogg"
+    "audio_file": "de/elf_male/elf_male_11.ogg"
   },
   {
     "voice_id": "elf_male_12",
@@ -1806,7 +1806,7 @@
     ],
     "original_file": "0A01E242.ogg",
     "text": "Wenn ihr ein Freund seid, könnt ihr mir bei meiner Wache Gesellschaft leisten.",
-    "audio_file": "de\\elf_male\\elf_male_12.ogg"
+    "audio_file": "de/elf_male/elf_male_12.ogg"
   },
   {
     "voice_id": "elf_male_13",
@@ -1826,7 +1826,7 @@
     ],
     "original_file": "0A021057.ogg",
     "text": "Orgspione haben andere Kreaturen mit dem Getrampel ihrer dreckigen Stiefel aufgeschreckt.",
-    "audio_file": "de\\elf_male\\elf_male_13.ogg"
+    "audio_file": "de/elf_male/elf_male_13.ogg"
   },
   {
     "voice_id": "elf_male_14",
@@ -1844,7 +1844,7 @@
     ],
     "original_file": "0A02A784.ogg",
     "text": "»Herrin Kelebros Schatulle? Sie hat euch nicht gesagt, wofür die ist, oder?«",
-    "audio_file": "de\\elf_male\\elf_male_14.ogg"
+    "audio_file": "de/elf_male/elf_male_14.ogg"
   },
   {
     "voice_id": "elf_male_15",
@@ -1864,7 +1864,7 @@
     ],
     "original_file": "0A01EEB4.ogg",
     "text": "Es klingt glaubwürdig, dass Ratten unsere Vorräte schmälern.",
-    "audio_file": "de\\elf_male\\elf_male_15.ogg"
+    "audio_file": "de/elf_male/elf_male_15.ogg"
   },
   {
     "voice_id": "elf_male_16",
@@ -1887,7 +1887,7 @@
     ],
     "original_file": "0A00E3DE.ogg",
     "text": "Danenglor ist unser und die Meereweil kehren hoffentlich nicht zurück.",
-    "audio_file": "de\\elf_male\\elf_male_16.ogg"
+    "audio_file": "de/elf_male/elf_male_16.ogg"
   },
   {
     "voice_id": "elf_male_17",
@@ -1918,7 +1918,7 @@
     ],
     "original_file": "0A020E43.ogg",
     "text": "Ich kenne den weinenden Krieger. Er ist ein gerissener und grausamer Drachenbändiger.",
-    "audio_file": "de\\elf_male\\elf_male_17.ogg"
+    "audio_file": "de/elf_male/elf_male_17.ogg"
   },
   {
     "voice_id": "elf_male_18",
@@ -1938,7 +1938,7 @@
     ],
     "original_file": "0A02A354.ogg",
     "text": "Willkommen zurück. Ihr riecht nach Rauch. Ihr wart wohl erfolgreich.",
-    "audio_file": "de\\elf_male\\elf_male_18.ogg"
+    "audio_file": "de/elf_male/elf_male_18.ogg"
   },
   {
     "voice_id": "elf_male_19",
@@ -1982,7 +1982,7 @@
     ],
     "original_file": "0A01D57D.ogg",
     "text": "Die Morgendämmerung macht unserem Kampf ein Ende. Zumindest für den Augenblick. Welch ein freudenvoller Sonnenaufgang.",
-    "audio_file": "de\\elf_male\\elf_male_19.ogg"
+    "audio_file": "de/elf_male/elf_male_19.ogg"
   },
   {
     "voice_id": "elf_male_20",
@@ -2000,7 +2000,7 @@
     ],
     "original_file": "0A020E12.ogg",
     "text": "Keine Angst, ich werde euch in die Tiefen des Waldes begleiten.",
-    "audio_file": "de\\elf_male\\elf_male_20.ogg"
+    "audio_file": "de/elf_male/elf_male_20.ogg"
   },
   {
     "voice_id": "elf_male_21",
@@ -2034,7 +2034,7 @@
     ],
     "original_file": "0A0297B5.ogg",
     "text": "Wir haben die Lage mit den Orks und seit kurzem mit den ruhelosen Toten beobachtet.",
-    "audio_file": "de\\elf_male\\elf_male_21.ogg"
+    "audio_file": "de/elf_male/elf_male_21.ogg"
   },
   {
     "voice_id": "ent_1",
@@ -2052,7 +2052,7 @@
     ],
     "original_file": "0A01DFC9.ogg",
     "text": "Seid ihr bereit für meine Geschichte, Winzling?",
-    "audio_file": "de\\ent\\ent_1.ogg"
+    "audio_file": "de/ent/ent_1.ogg"
   },
   {
     "voice_id": "hobbit_female_1",
@@ -2070,7 +2070,7 @@
     ],
     "original_file": "0A01F539.ogg",
     "text": "Ist das ein Trick? Bingo möchte uns zum Abendessen einladen?",
-    "audio_file": "de\\hobbit_female\\hobbit_female_1.ogg"
+    "audio_file": "de/hobbit_female/hobbit_female_1.ogg"
   },
   {
     "voice_id": "hobbit_female_2",
@@ -2088,7 +2088,7 @@
     ],
     "original_file": "0A02ADA9.ogg",
     "text": "Oh, hallo. Hat Mutter euch geschickt? Danke, dass ihr mir einen Weg durch diese gemeinen Schindkröten freigemacht habt.",
-    "audio_file": "de\\hobbit_female\\hobbit_female_2.ogg"
+    "audio_file": "de/hobbit_female/hobbit_female_2.ogg"
   },
   {
     "voice_id": "hobbit_female_3",
@@ -2106,7 +2106,7 @@
     ],
     "original_file": "0A02CD3C.ogg",
     "text": "Wenn ihr eure Rolle gespielt habt, könnt ihr euch davon schleichen, um die Festung zu durchsuchen.",
-    "audio_file": "de\\hobbit_female\\hobbit_female_3.ogg"
+    "audio_file": "de/hobbit_female/hobbit_female_3.ogg"
   },
   {
     "voice_id": "hobbit_female_4",
@@ -2133,7 +2133,7 @@
     ],
     "original_file": "0A029810.ogg",
     "text": "Ihr tragt da ein interessantes Artefakt. Es hat sicher eine tolle Geschichte.",
-    "audio_file": "de\\hobbit_female\\hobbit_female_4.ogg"
+    "audio_file": "de/hobbit_female/hobbit_female_4.ogg"
   },
   {
     "voice_id": "hobbit_female_5",
@@ -2151,7 +2151,7 @@
     ],
     "original_file": "0A02D60E.ogg",
     "text": "Wir können Mullahsars Wissen nutzen, ohne ihm vollständig zu vertrauen.",
-    "audio_file": "de\\hobbit_female\\hobbit_female_5.ogg"
+    "audio_file": "de/hobbit_female/hobbit_female_5.ogg"
   },
   {
     "voice_id": "hobbit_female_6",
@@ -2175,7 +2175,7 @@
     ],
     "original_file": "0A0151D2.ogg",
     "text": "Ich bin seit dem Zeitpunkt kein Falke mehr, als Lou Brenin uns an den Zauberer verkauft hat.",
-    "audio_file": "de\\hobbit_female\\hobbit_female_6.ogg"
+    "audio_file": "de/hobbit_female/hobbit_female_6.ogg"
   },
   {
     "voice_id": "hobbit_female_7",
@@ -2193,7 +2193,7 @@
     ],
     "original_file": "0A02D068.ogg",
     "text": "Ordakai-Soldaten strömten durch das Dorf. Viele von ihnen blickten mit verängstigter Miene immer wieder hinter sich.",
-    "audio_file": "de\\hobbit_female\\hobbit_female_7.ogg"
+    "audio_file": "de/hobbit_female/hobbit_female_7.ogg"
   },
   {
     "voice_id": "hobbit_female_8",
@@ -2217,7 +2217,7 @@
     ],
     "original_file": "0A0297EC.ogg",
     "text": "Habt ihr einen Augenblick Zeit? Ein seltsamer Schatten lauert in der Wildnis.",
-    "audio_file": "de\\hobbit_female\\hobbit_female_8.ogg"
+    "audio_file": "de/hobbit_female/hobbit_female_8.ogg"
   },
   {
     "voice_id": "hobbit_female_9",
@@ -2237,7 +2237,7 @@
     ],
     "original_file": "0A02B229.ogg",
     "text": "Rosseran hat euch aufgetragen, mir beim Sammeln der Zutaten für die Salbe zu helfen?",
-    "audio_file": "de\\hobbit_female\\hobbit_female_9.ogg"
+    "audio_file": "de/hobbit_female/hobbit_female_9.ogg"
   },
   {
     "voice_id": "hobbit_male_1",
@@ -2271,7 +2271,7 @@
     ],
     "original_file": "0A01FD2F.ogg",
     "text": "Dies ist die Straße nach Mordor? Man könnte es für nichts anderes halten.",
-    "audio_file": "de\\hobbit_male\\hobbit_male_1.ogg"
+    "audio_file": "de/hobbit_male/hobbit_male_1.ogg"
   },
   {
     "voice_id": "hobbit_male_2",
@@ -2291,7 +2291,7 @@
     ],
     "original_file": "0A02BF38.ogg",
     "text": "Mein Lehrer Galim hat vorgeschlagen, dass ich die Lehrstunde beginnen soll. Also werde ich mein Bestes geben.",
-    "audio_file": "de\\hobbit_male\\hobbit_male_2.ogg"
+    "audio_file": "de/hobbit_male/hobbit_male_2.ogg"
   },
   {
     "voice_id": "hobbit_male_3",
@@ -2309,7 +2309,7 @@
     ],
     "original_file": "0A02B7CF.ogg",
     "text": "Ich bitte euch gütigst um Diskretion, auf dass der Zorn meiner Herren meinen Posten nicht gefährdet.",
-    "audio_file": "de\\hobbit_male\\hobbit_male_3.ogg"
+    "audio_file": "de/hobbit_male/hobbit_male_3.ogg"
   },
   {
     "voice_id": "hobbit_male_4",
@@ -2327,7 +2327,7 @@
     ],
     "original_file": "0A023E08.ogg",
     "text": "Habt ihr einen Favoriten? Ja, das ist eine schwere Wahl.",
-    "audio_file": "de\\hobbit_male\\hobbit_male_4.ogg"
+    "audio_file": "de/hobbit_male/hobbit_male_4.ogg"
   },
   {
     "voice_id": "hobbit_male_5",
@@ -2350,7 +2350,7 @@
     ],
     "original_file": "0A02A767.ogg",
     "text": "Tut mir leid, dass wir uns nicht am Leuchtfeuer treffen konnten, aber Ludbin schnüffelte dort herum.",
-    "audio_file": "de\\hobbit_male\\hobbit_male_5.ogg"
+    "audio_file": "de/hobbit_male/hobbit_male_5.ogg"
   },
   {
     "voice_id": "hobbit_male_6",
@@ -2368,7 +2368,7 @@
     ],
     "original_file": "0A02BC9D.ogg",
     "text": "Für einen Fremdling wirkt ihr recht fähig. Und meine Verzweiflung ist groß genug, um mich an jemanden wie euch zu wenden.",
-    "audio_file": "de\\hobbit_male\\hobbit_male_6.ogg"
+    "audio_file": "de/hobbit_male/hobbit_male_6.ogg"
   },
   {
     "voice_id": "hobbit_male_7",
@@ -2402,7 +2402,7 @@
     ],
     "original_file": "0A023DC8.ogg",
     "text": "Kenrik verkündete, dass die Éothéod zum Herumstreifen weitläufigere Felder brauchten.",
-    "audio_file": "de\\hobbit_male\\hobbit_male_7.ogg"
+    "audio_file": "de/hobbit_male/hobbit_male_7.ogg"
   },
   {
     "voice_id": "hobbit_male_8",
@@ -2427,7 +2427,7 @@
     ],
     "original_file": "0A0133A0.ogg",
     "text": "Ein paar Grenzer haben sich zum Nordhüttinger Hof aufgemacht. Ihr solltet gehen und Nachforschungen anstellen.",
-    "audio_file": "de\\hobbit_male\\hobbit_male_8.ogg"
+    "audio_file": "de/hobbit_male/hobbit_male_8.ogg"
   },
   {
     "voice_id": "hobbit_male_9",
@@ -2445,7 +2445,7 @@
     ],
     "original_file": "0A013380.ogg",
     "text": "Wenn irgendjemand die letzten Worte dieses Tadur-Kerls verstehen kann, wird er es sein.",
-    "audio_file": "de\\hobbit_male\\hobbit_male_9.ogg"
+    "audio_file": "de/hobbit_male/hobbit_male_9.ogg"
   },
   {
     "voice_id": "man_female_1",
@@ -2510,7 +2510,7 @@
     ],
     "original_file": "0A02D05E.ogg",
     "text": "Wir stehen so kurz vor dem Ziel. Ich kann den Sieg schon schmecken.",
-    "audio_file": "de\\man_female\\man_female_1.ogg"
+    "audio_file": "de/man_female/man_female_1.ogg"
   },
   {
     "voice_id": "man_female_2",
@@ -2536,7 +2536,7 @@
     ],
     "original_file": "0A021001.ogg",
     "text": "In den Königreichen, durch die unsere Straßen führen, leben keine Fremden, sondern unsere Brüder.",
-    "audio_file": "de\\man_female\\man_female_2.ogg"
+    "audio_file": "de/man_female/man_female_2.ogg"
   },
   {
     "voice_id": "man_female_3",
@@ -2554,7 +2554,7 @@
     ],
     "original_file": "0A02A852.ogg",
     "text": "Mein Mann ist derzeit ziemlich beschäftigt, aber ihr könnt mit mir reden.",
-    "audio_file": "de\\man_female\\man_female_3.ogg"
+    "audio_file": "de/man_female/man_female_3.ogg"
   },
   {
     "voice_id": "man_female_4",
@@ -2576,7 +2576,7 @@
     ],
     "original_file": "0A02AFC4.ogg",
     "text": "Dann lasst uns loslegen, Fremdling. Wir nehmen euch mit uns in die Zitadelle.",
-    "audio_file": "de\\man_female\\man_female_4.ogg"
+    "audio_file": "de/man_female/man_female_4.ogg"
   },
   {
     "voice_id": "man_female_5",
@@ -2610,7 +2610,7 @@
     ],
     "original_file": "0A01D16E.ogg",
     "text": "Er war immer nett zu mir. Ich mochte seinen buschigen roten Bart.",
-    "audio_file": "de\\man_female\\man_female_5.ogg"
+    "audio_file": "de/man_female/man_female_5.ogg"
   },
   {
     "voice_id": "man_female_6",
@@ -2628,7 +2628,7 @@
     ],
     "original_file": "0A02962D.ogg",
     "text": "Ich bin so wütend, dass unsere Reise nach Tarbad von diesen schrecklichen Orks ruiniert wurde.",
-    "audio_file": "de\\man_female\\man_female_6.ogg"
+    "audio_file": "de/man_female/man_female_6.ogg"
   },
   {
     "voice_id": "man_female_7",
@@ -2722,7 +2722,7 @@
     ],
     "original_file": "0A02C97E.ogg",
     "text": "Kaiba hat uns jeden Tag besucht und uns Neuigkeiten aus der Stadt gebracht.",
-    "audio_file": "de\\man_female\\man_female_7.ogg"
+    "audio_file": "de/man_female/man_female_7.ogg"
   },
   {
     "voice_id": "man_female_8",
@@ -2740,7 +2740,7 @@
     ],
     "original_file": "0A02D720.ogg",
     "text": "Es gibt in Nan Ogol viele Gefahren und viele Gelegenheiten für eine Kriegerin, sich als würdig zu erweisen.",
-    "audio_file": "de\\man_female\\man_female_8.ogg"
+    "audio_file": "de/man_female/man_female_8.ogg"
   },
   {
     "voice_id": "man_female_9",
@@ -2778,7 +2778,7 @@
     ],
     "original_file": "0A02CA09.ogg",
     "text": "Seid gegrüßt. Ich brauche weitere Proben, um sie in Sajana zu studieren.",
-    "audio_file": "de\\man_female\\man_female_9.ogg"
+    "audio_file": "de/man_female/man_female_9.ogg"
   },
   {
     "voice_id": "man_female_10",
@@ -2824,7 +2824,7 @@
     ],
     "original_file": "0A01EDAB.ogg",
     "text": "Als wir Minas Tirith verließen, sah ich aus Osgeliat Rauch aufsteigen.",
-    "audio_file": "de\\man_female\\man_female_10.ogg"
+    "audio_file": "de/man_female/man_female_10.ogg"
   },
   {
     "voice_id": "man_female_11",
@@ -2863,7 +2863,7 @@
     ],
     "original_file": "0A014712.ogg",
     "text": "Ivan ist schon immer ein Narr gewesen. Probiert nie das Gift, das ihr mischt.",
-    "audio_file": "de\\man_female\\man_female_11.ogg"
+    "audio_file": "de/man_female/man_female_11.ogg"
   },
   {
     "voice_id": "man_female_12",
@@ -2891,7 +2891,7 @@
     ],
     "original_file": "0A02D130.ogg",
     "text": "Ihr habt mir geholfen, Einzelheiten zu anblicken und Klängen zu sammeln, aber wir müssen noch mehr Sinne bedienen.",
-    "audio_file": "de\\man_female\\man_female_12.ogg"
+    "audio_file": "de/man_female/man_female_12.ogg"
   },
   {
     "voice_id": "man_female_13",
@@ -2948,7 +2948,7 @@
     ],
     "original_file": "0A014632.ogg",
     "text": "Die Sippen des Dunlands haben eine stolze Geschichte. Das gilt besonders für die Falken.",
-    "audio_file": "de\\man_female\\man_female_13.ogg"
+    "audio_file": "de/man_female/man_female_13.ogg"
   },
   {
     "voice_id": "man_female_14",
@@ -2995,7 +2995,7 @@
     ],
     "original_file": "0A02BBE1.ogg",
     "text": "Was habt ihr mir gebracht? Eine Vorratsbestellung für eine Karawane, die die Stadt verlässt?",
-    "audio_file": "de\\man_female\\man_female_14.ogg"
+    "audio_file": "de/man_female/man_female_14.ogg"
   },
   {
     "voice_id": "man_female_15",
@@ -3048,7 +3048,7 @@
     ],
     "original_file": "0A02B692.ogg",
     "text": "Ich habe das Buch zwar, will aber euer Geld nicht. Ich habe hier den ganzen Tag lang mit den Ratten zu tun.",
-    "audio_file": "de\\man_female\\man_female_15.ogg"
+    "audio_file": "de/man_female/man_female_15.ogg"
   },
   {
     "voice_id": "man_female_16",
@@ -3099,7 +3099,7 @@
     ],
     "original_file": "0A0200A0.ogg",
     "text": "Ich habe mit Rogrin am schwarzen Tor gesprochen. Er schien sehr freundlich zu sein.",
-    "audio_file": "de\\man_female\\man_female_16.ogg"
+    "audio_file": "de/man_female/man_female_16.ogg"
   },
   {
     "voice_id": "man_female_17",
@@ -3138,7 +3138,7 @@
     ],
     "original_file": "0A02C99C.ogg",
     "text": "Danke für sein Tagebuch. Ich werde es in Ehren halten.",
-    "audio_file": "de\\man_female\\man_female_17.ogg"
+    "audio_file": "de/man_female/man_female_17.ogg"
   },
   {
     "voice_id": "man_female_18",
@@ -3200,7 +3200,7 @@
     ],
     "original_file": "0A02B5EF.ogg",
     "text": "Coltec hat mir diese Informationen aus persönlichen Gründen erst mit Verspätung zukommen lassen.",
-    "audio_file": "de\\man_female\\man_female_18.ogg"
+    "audio_file": "de/man_female/man_female_18.ogg"
   },
   {
     "voice_id": "man_female_19",
@@ -3230,7 +3230,7 @@
     ],
     "original_file": "0A02C9F3.ogg",
     "text": "Unsere wenigen gesunden Männer konnten ihr Lager auskundschaften. Sie bauen Katapulte und füllen Fässer mit heißem Pech.",
-    "audio_file": "de\\man_female\\man_female_19.ogg"
+    "audio_file": "de/man_female/man_female_19.ogg"
   },
   {
     "voice_id": "man_female_20",
@@ -3260,7 +3260,7 @@
     ],
     "original_file": "0A02B68D.ogg",
     "text": "Nein, nein, nein, nichts benötigt, nichts gewünscht, nichts erhofft.",
-    "audio_file": "de\\man_female\\man_female_20.ogg"
+    "audio_file": "de/man_female/man_female_20.ogg"
   },
   {
     "voice_id": "man_female_21",
@@ -3313,7 +3313,7 @@
     ],
     "original_file": "0A02AD8C.ogg",
     "text": "Verzeiht, aber es war hart für mich, das zu hören.",
-    "audio_file": "de\\man_female\\man_female_21.ogg"
+    "audio_file": "de/man_female/man_female_21.ogg"
   },
   {
     "voice_id": "man_female_22",
@@ -3351,7 +3351,7 @@
     ],
     "original_file": "0A02AFF3.ogg",
     "text": "Mein Ehemann heißt Felix und er lebt noch.",
-    "audio_file": "de\\man_female\\man_female_22.ogg"
+    "audio_file": "de/man_female/man_female_22.ogg"
   },
   {
     "voice_id": "man_female_23",
@@ -3376,7 +3376,7 @@
     ],
     "original_file": "0A02AEDC.ogg",
     "text": "Einen Augenblick. Wenn diese Markierung stimmt, dann haben wir vielleicht das Wrack der Ekteldor gefunden.",
-    "audio_file": "de\\man_female\\man_female_23.ogg"
+    "audio_file": "de/man_female/man_female_23.ogg"
   },
   {
     "voice_id": "man_female_24",
@@ -3421,7 +3421,7 @@
     ],
     "original_file": "0A02B485.ogg",
     "text": "Ich kann zwar ein Mittel gegen Flöhe herstellen, aber dieser Geldbeutel deckt nicht die Kosten.",
-    "audio_file": "de\\man_female\\man_female_24.ogg"
+    "audio_file": "de/man_female/man_female_24.ogg"
   },
   {
     "voice_id": "man_female_25",
@@ -3482,7 +3482,7 @@
     ],
     "original_file": "0A01E296.ogg",
     "text": "Imrahil ist im Volk sehr beliebt, aber seine Tochter Lotiriel konnte sich noch nicht als Anführerin bewähren.",
-    "audio_file": "de\\man_female\\man_female_25.ogg"
+    "audio_file": "de/man_female/man_female_25.ogg"
   },
   {
     "voice_id": "man_female_26",
@@ -3518,7 +3518,7 @@
     ],
     "original_file": "0A02A7FF.ogg",
     "text": "Ha, ich hoffe, Sie haben Spaß dabei, durch den Matsch zu stapfen.",
-    "audio_file": "de\\man_female\\man_female_26.ogg"
+    "audio_file": "de/man_female/man_female_26.ogg"
   },
   {
     "voice_id": "man_female_27",
@@ -3557,7 +3557,7 @@
     ],
     "original_file": "0A02C9A8.ogg",
     "text": "Guter Scherrer ist ein Geschenk, das geteilt gehört. Ach was, guter Scherrer, der beste Scherrer.",
-    "audio_file": "de\\man_female\\man_female_27.ogg"
+    "audio_file": "de/man_female/man_female_27.ogg"
   },
   {
     "voice_id": "man_female_28",
@@ -3581,7 +3581,7 @@
     ],
     "original_file": "0A02AE92.ogg",
     "text": "Ich würde euch umarmen, wenn ich könnte. Doch mein Käfig ist fest versperrt.",
-    "audio_file": "de\\man_female\\man_female_28.ogg"
+    "audio_file": "de/man_female/man_female_28.ogg"
   },
   {
     "voice_id": "man_female_29",
@@ -3599,7 +3599,7 @@
     ],
     "original_file": "0A01EF49.ogg",
     "text": "Es bringt nichts, ängstlich zu sein. Wir müssen einen klaren Kopf behalten.",
-    "audio_file": "de\\man_female\\man_female_29.ogg"
+    "audio_file": "de/man_female/man_female_29.ogg"
   },
   {
     "voice_id": "man_female_30",
@@ -3617,7 +3617,7 @@
     ],
     "original_file": "0A02CA6E.ogg",
     "text": "Passt auf, wo ihr hintretet und stürzt nirgends runter.",
-    "audio_file": "de\\man_female\\man_female_30.ogg"
+    "audio_file": "de/man_female/man_female_30.ogg"
   },
   {
     "voice_id": "man_female_31",
@@ -3671,7 +3671,7 @@
     ],
     "original_file": "0A02C9B5.ogg",
     "text": "Wenn ihr jemals Unterstützung benötigt, könnt ihr auf Terkas Reisende zählen.",
-    "audio_file": "de\\man_female\\man_female_31.ogg"
+    "audio_file": "de/man_female/man_female_31.ogg"
   },
   {
     "voice_id": "man_female_32",
@@ -3689,7 +3689,7 @@
     ],
     "original_file": "0A029A5F.ogg",
     "text": "Ah, ihr habt meinen blauen Umhang gefunden, ja?",
-    "audio_file": "de\\man_female\\man_female_32.ogg"
+    "audio_file": "de/man_female/man_female_32.ogg"
   },
   {
     "voice_id": "man_female_33",
@@ -3727,7 +3727,7 @@
     ],
     "original_file": "0A01B938.ogg",
     "text": "Wir müssen Drafli Breitschild befreien. Aber alle müssen bereit sein.",
-    "audio_file": "de\\man_female\\man_female_33.ogg"
+    "audio_file": "de/man_female/man_female_33.ogg"
   },
   {
     "voice_id": "man_female_34",
@@ -3753,7 +3753,7 @@
     ],
     "original_file": "0A02B480.ogg",
     "text": "Was ich von den Verwandten der Münzen halte? Das ist schwer zu beantworten.",
-    "audio_file": "de\\man_female\\man_female_34.ogg"
+    "audio_file": "de/man_female/man_female_34.ogg"
   },
   {
     "voice_id": "man_female_35",
@@ -3773,7 +3773,7 @@
     ],
     "original_file": "0A02D38F.ogg",
     "text": "Die hat mir weniger Freude bereitet. Aber das ist kein Vorwurf.",
-    "audio_file": "de\\man_female\\man_female_35.ogg"
+    "audio_file": "de/man_female/man_female_35.ogg"
   },
   {
     "voice_id": "man_female_36",
@@ -3805,7 +3805,7 @@
     ],
     "original_file": "0A01CF00.ogg",
     "text": "Wir vier können zusammen mehr ausrichten als jeder von uns allein.",
-    "audio_file": "de\\man_female\\man_female_36.ogg"
+    "audio_file": "de/man_female/man_female_36.ogg"
   },
   {
     "voice_id": "man_female_37",
@@ -3828,7 +3828,7 @@
     ],
     "original_file": "0A01C8FD.ogg",
     "text": "Es wird einige Zeit dauern, bevor alle Einwohner bereit sind aufzubrechen. Aber es ist bereits ein Anfang.",
-    "audio_file": "de\\man_female\\man_female_37.ogg"
+    "audio_file": "de/man_female/man_female_37.ogg"
   },
   {
     "voice_id": "man_female_38",
@@ -3856,7 +3856,7 @@
     ],
     "original_file": "0A01CD66.ogg",
     "text": "Habt ihr etwas Zeit für eine alte Frau, Botschaftenbringer?",
-    "audio_file": "de\\man_female\\man_female_38.ogg"
+    "audio_file": "de/man_female/man_female_38.ogg"
   },
   {
     "voice_id": "man_female_39",
@@ -3891,7 +3891,7 @@
     ],
     "original_file": "0A029BEF.ogg",
     "text": "Werte Freunde, nein, so darf ich euch nicht nennen, da unsere Freundschaft auf einer Täuschung fußt. Es tut mir leid.",
-    "audio_file": "de\\man_female\\man_female_39.ogg"
+    "audio_file": "de/man_female/man_female_39.ogg"
   },
   {
     "voice_id": "man_male_1",
@@ -3923,7 +3923,7 @@
     ],
     "original_file": "0A01B703.ogg",
     "text": "Mein Vater ist ein harter Mann. Ich glaube nicht, dass er sich über unseren Besuch freuen wird.",
-    "audio_file": "de\\man_male\\man_male_1.ogg"
+    "audio_file": "de/man_male/man_male_1.ogg"
   },
   {
     "voice_id": "man_male_2",
@@ -3992,7 +3992,7 @@
     ],
     "original_file": "0A02CB14.ogg",
     "text": "Mitzadi wollte nach Urmach zurückkehren, um wieder zu ihren eigenen Soldaten zu stoßen, ehe sie nach Süden reist.",
-    "audio_file": "de\\man_male\\man_male_2.ogg"
+    "audio_file": "de/man_male/man_male_2.ogg"
   },
   {
     "voice_id": "man_male_3",
@@ -4014,7 +4014,7 @@
     ],
     "original_file": "0A02AEEF.ogg",
     "text": "Ihr kehrt mit guten Neuigkeiten zurück, wie ich hoffe. Ausgezeichnet. Wir danken euch.",
-    "audio_file": "de\\man_male\\man_male_3.ogg"
+    "audio_file": "de/man_male/man_male_3.ogg"
   },
   {
     "voice_id": "man_male_4",
@@ -4034,7 +4034,7 @@
     ],
     "original_file": "0A02C7F9.ogg",
     "text": "Die Leute haben gefordert, dass ich den Guard im Keda beitrete. Als Hafenmeister konnte ich mich nicht weigern.",
-    "audio_file": "de\\man_male\\man_male_4.ogg"
+    "audio_file": "de/man_male/man_male_4.ogg"
   },
   {
     "voice_id": "man_male_5",
@@ -4058,7 +4058,7 @@
     ],
     "original_file": "0A02D867.ogg",
     "text": "Wir sind zwar wenige, doch ich glaube, das ist ein Vorteil.",
-    "audio_file": "de\\man_male\\man_male_5.ogg"
+    "audio_file": "de/man_male/man_male_5.ogg"
   },
   {
     "voice_id": "man_male_6",
@@ -4092,7 +4092,7 @@
     ],
     "original_file": "0A024860.ogg",
     "text": "Ich glaube, wir haben einen Anhaltspunkt. Überlegen wir uns die nächsten Schritte.",
-    "audio_file": "de\\man_male\\man_male_6.ogg"
+    "audio_file": "de/man_male/man_male_6.ogg"
   },
   {
     "voice_id": "man_male_7",
@@ -4122,7 +4122,7 @@
     ],
     "original_file": "0A02B1F1.ogg",
     "text": "Ein Mann aus Gondor hat einen neuen Marktstand im Segelhafen eröffnet?",
-    "audio_file": "de\\man_male\\man_male_7.ogg"
+    "audio_file": "de/man_male/man_male_7.ogg"
   },
   {
     "voice_id": "man_male_8",
@@ -4154,7 +4154,7 @@
     ],
     "original_file": "0A01FEBD.ogg",
     "text": "Ihr und der Zauberer werden ebenfalls in die Stadt kommen?",
-    "audio_file": "de\\man_male\\man_male_8.ogg"
+    "audio_file": "de/man_male/man_male_8.ogg"
   },
   {
     "voice_id": "man_male_9",
@@ -4178,7 +4178,7 @@
     ],
     "original_file": "0A01EE81.ogg",
     "text": "Hinter diesem Tor liegt der dritte Ring, der Handwerkerring.",
-    "audio_file": "de\\man_male\\man_male_9.ogg"
+    "audio_file": "de/man_male/man_male_9.ogg"
   },
   {
     "voice_id": "man_male_10",
@@ -4217,7 +4217,7 @@
     ],
     "original_file": "0A01FAF5.ogg",
     "text": "Würdet ihr Duin hier fragen, ob er bereit dazu ist, seine Söhne zu identifizieren?",
-    "audio_file": "de\\man_male\\man_male_10.ogg"
+    "audio_file": "de/man_male/man_male_10.ogg"
   },
   {
     "voice_id": "man_male_11",
@@ -4244,7 +4244,7 @@
     ],
     "original_file": "0A02AE2A.ogg",
     "text": "Erwartet ihr wirklich, dass diese Elbenkriegerin über die Pfade der Toten kommt?",
-    "audio_file": "de\\man_male\\man_male_11.ogg"
+    "audio_file": "de/man_male/man_male_11.ogg"
   },
   {
     "voice_id": "man_male_12",
@@ -4266,7 +4266,7 @@
     ],
     "original_file": "0A014B36.ogg",
     "text": "Eure Heimat, das Auenland, klingt nach Gemütlichkeit.",
-    "audio_file": "de\\man_male\\man_male_12.ogg"
+    "audio_file": "de/man_male/man_male_12.ogg"
   },
   {
     "voice_id": "man_male_13",
@@ -4290,7 +4290,7 @@
     ],
     "original_file": "0A02ADC2.ogg",
     "text": "Ihr seid wegen eines Mannschaftsmitglieds hergekommen und nun habt ihr sogar zwei.",
-    "audio_file": "de\\man_male\\man_male_13.ogg"
+    "audio_file": "de/man_male/man_male_13.ogg"
   },
   {
     "voice_id": "man_male_14",
@@ -4308,7 +4308,7 @@
     ],
     "original_file": "0A02D889.ogg",
     "text": "Welche Kraft besitzen eure Armeen, meinen Meister stürzen zu können?",
-    "audio_file": "de\\man_male\\man_male_14.ogg"
+    "audio_file": "de/man_male/man_male_14.ogg"
   },
   {
     "voice_id": "man_male_15",
@@ -4328,7 +4328,7 @@
     ],
     "original_file": "0A01B8AA.ogg",
     "text": "Willkommen in der Stadt des Waldmeisters, Freunde aus fernen Ländern.",
-    "audio_file": "de\\man_male\\man_male_15.ogg"
+    "audio_file": "de/man_male/man_male_15.ogg"
   },
   {
     "voice_id": "man_male_16",
@@ -4346,7 +4346,7 @@
     ],
     "original_file": "0A01E3B0.ogg",
     "text": "Wenn ihr euch jetzt leise den Hügel hinaufschleicht, könnt ihr den Feind vielleicht aufspüren und überraschen.",
-    "audio_file": "de\\man_male\\man_male_16.ogg"
+    "audio_file": "de/man_male/man_male_16.ogg"
   },
   {
     "voice_id": "man_male_17",
@@ -4374,7 +4374,7 @@
     ],
     "original_file": "0A0238DF.ogg",
     "text": "Kommt, versorgen wir die Verwundeten und sehen nach dem Lager.",
-    "audio_file": "de\\man_male\\man_male_17.ogg"
+    "audio_file": "de/man_male/man_male_17.ogg"
   },
   {
     "voice_id": "man_male_18",
@@ -4392,7 +4392,7 @@
     ],
     "original_file": "0A01E6AA.ogg",
     "text": "Grimbeorn fordert euch auf, eure beste Ausrüstung einzusetzen.",
-    "audio_file": "de\\man_male\\man_male_18.ogg"
+    "audio_file": "de/man_male/man_male_18.ogg"
   },
   {
     "voice_id": "man_male_19",
@@ -4414,7 +4414,7 @@
     ],
     "original_file": "0A02B1D5.ogg",
     "text": "Bevor wir ins Geschäft kommen, muss ich wissen, ob ihr auch so denkt.",
-    "audio_file": "de\\man_male\\man_male_19.ogg"
+    "audio_file": "de/man_male/man_male_19.ogg"
   },
   {
     "voice_id": "man_male_20",
@@ -4441,7 +4441,7 @@
     ],
     "original_file": "0A02BC0F.ogg",
     "text": "Schreiber und Gelehrte versammeln sich auf der Terrasse westlich der Arena in den Torgärten.",
-    "audio_file": "de\\man_male\\man_male_20.ogg"
+    "audio_file": "de/man_male/man_male_20.ogg"
   },
   {
     "voice_id": "man_male_21",
@@ -4461,7 +4461,7 @@
     ],
     "original_file": "0A02D81F.ogg",
     "text": "Wenn ihr den Chemoseal hier in Kustschela helfen wollt, solltet ihr mit Ruth Purike sprechen.",
-    "audio_file": "de\\man_male\\man_male_21.ogg"
+    "audio_file": "de/man_male/man_male_21.ogg"
   },
   {
     "voice_id": "man_male_22",
@@ -4481,7 +4481,7 @@
     ],
     "original_file": "0A01F06D.ogg",
     "text": "Der fünfte Ring ist der Gelehrtenring und er ist ein Ort des Lernens.",
-    "audio_file": "de\\man_male\\man_male_22.ogg"
+    "audio_file": "de/man_male/man_male_22.ogg"
   },
   {
     "voice_id": "man_male_23",
@@ -4499,7 +4499,7 @@
     ],
     "original_file": "0A01EF84.ogg",
     "text": "Es wird nicht lange dauern, bis die Stadt umzingelt ist. Ich hoffe, wir sind bereit.",
-    "audio_file": "de\\man_male\\man_male_23.ogg"
+    "audio_file": "de/man_male/man_male_23.ogg"
   },
   {
     "voice_id": "man_male_24",
@@ -4519,7 +4519,7 @@
     ],
     "original_file": "0A01EEEB.ogg",
     "text": "Ah, ihr seid hier, um diesem Burschen ein edles Pferd zu kaufen?",
-    "audio_file": "de\\man_male\\man_male_24.ogg"
+    "audio_file": "de/man_male/man_male_24.ogg"
   },
   {
     "voice_id": "man_male_25",
@@ -4558,7 +4558,7 @@
     ],
     "original_file": "0A02D69D.ogg",
     "text": "Wir bewachen Gefangenen. Nichts zu befürchten, während ihr weg seid.",
-    "audio_file": "de\\man_male\\man_male_25.ogg"
+    "audio_file": "de/man_male/man_male_25.ogg"
   },
   {
     "voice_id": "man_male_26",
@@ -4596,7 +4596,7 @@
     ],
     "original_file": "0A02B0A2.ogg",
     "text": "Ich hoffe, der Rest der Besatzung hat etwas Nützliches herausfinden können. Denn ich hatte da meine liebe Not.",
-    "audio_file": "de\\man_male\\man_male_26.ogg"
+    "audio_file": "de/man_male/man_male_26.ogg"
   },
   {
     "voice_id": "man_male_27",
@@ -4620,7 +4620,7 @@
     ],
     "original_file": "0A02AEB6.ogg",
     "text": "Ihr seid hier nicht erwünscht. Ebenso wenig wie mein Neffe.",
-    "audio_file": "de\\man_male\\man_male_27.ogg"
+    "audio_file": "de/man_male/man_male_27.ogg"
   },
   {
     "voice_id": "man_male_28",
@@ -4642,7 +4642,7 @@
     ],
     "original_file": "0A01F082.ogg",
     "text": "Ich kann es Ihnen nicht verdenken, dass Sie weggelaufen sind, aber Sie müssen lernen, Ihre Angst zu beherrschen.",
-    "audio_file": "de\\man_male\\man_male_28.ogg"
+    "audio_file": "de/man_male/man_male_28.ogg"
   },
   {
     "voice_id": "man_male_29",
@@ -4689,7 +4689,7 @@
     ],
     "original_file": "0A01F059.ogg",
     "text": "Echadon hat euch gebeten, mit Parthenon zu sprechen? Das ist eine gute Idee.",
-    "audio_file": "de\\man_male\\man_male_29.ogg"
+    "audio_file": "de/man_male/man_male_29.ogg"
   },
   {
     "voice_id": "man_male_30",
@@ -4720,7 +4720,7 @@
     ],
     "original_file": "0A0296A6.ogg",
     "text": "Ich muss zugeben, ich hatte nicht erwartet, dass ihr zurückkehrt. So schnell meine ich.",
-    "audio_file": "de\\man_male\\man_male_30.ogg"
+    "audio_file": "de/man_male/man_male_30.ogg"
   },
   {
     "voice_id": "man_male_31",
@@ -4742,7 +4742,7 @@
     ],
     "original_file": "0A02A795.ogg",
     "text": "Was für eine Überraschung. Ich freue mich, euch wiederzusehen, jetzt wo diese dunklen Tage hinter uns liegen.",
-    "audio_file": "de\\man_male\\man_male_31.ogg"
+    "audio_file": "de/man_male/man_male_31.ogg"
   },
   {
     "voice_id": "man_male_32",
@@ -4762,7 +4762,7 @@
     ],
     "original_file": "0A01ED2B.ogg",
     "text": "Ihr kommt gerade recht. Ich habe den Damen gerade von unseren Abenteuern erzählt.",
-    "audio_file": "de\\man_male\\man_male_32.ogg"
+    "audio_file": "de/man_male/man_male_32.ogg"
   },
   {
     "voice_id": "man_male_33",
@@ -4788,7 +4788,7 @@
     ],
     "original_file": "0A02A75E.ogg",
     "text": "Könnt ihr mir vielleicht einen Gefallen tun? Bringt dieses Leuchtfeueröl zu Halven, damit sie es sicher verwahren kann.",
-    "audio_file": "de\\man_male\\man_male_33.ogg"
+    "audio_file": "de/man_male/man_male_33.ogg"
   },
   {
     "voice_id": "man_male_34",
@@ -4814,7 +4814,7 @@
     ],
     "original_file": "0A029788.ogg",
     "text": "Was könnten solche entsetzliche Kreaturen hier in Herne wollen?",
-    "audio_file": "de\\man_male\\man_male_34.ogg"
+    "audio_file": "de/man_male/man_male_34.ogg"
   },
   {
     "voice_id": "man_male_35",
@@ -4832,7 +4832,7 @@
     ],
     "original_file": "0A02039B.ogg",
     "text": "Ihr solltet mit dem König sprechen. Etwas Schreckliches ist vorgefallen.",
-    "audio_file": "de\\man_male\\man_male_35.ogg"
+    "audio_file": "de/man_male/man_male_35.ogg"
   },
   {
     "voice_id": "man_male_36",
@@ -4867,7 +4867,7 @@
     ],
     "original_file": "0A02CAC4.ogg",
     "text": "Sie bleibt? Gut. Eine Schreiberin besteht in dieser Wüste nicht allein.",
-    "audio_file": "de\\man_male\\man_male_36.ogg"
+    "audio_file": "de/man_male/man_male_36.ogg"
   },
   {
     "voice_id": "man_male_37",
@@ -4887,7 +4887,7 @@
     ],
     "original_file": "0A01FEE6.ogg",
     "text": "Nutzt die Kleidung, die ich euch gegeben habe, um Ukrokor und anderen wie ihm ein Ende zu bereiten.",
-    "audio_file": "de\\man_male\\man_male_37.ogg"
+    "audio_file": "de/man_male/man_male_37.ogg"
   },
   {
     "voice_id": "man_male_38",
@@ -4919,7 +4919,7 @@
     ],
     "original_file": "0A014BC6.ogg",
     "text": "Es kommen viele Elben ins Dunland und einige von uns sind solchen Raritäten gegenüber zu Recht misstrauisch.",
-    "audio_file": "de\\man_male\\man_male_38.ogg"
+    "audio_file": "de/man_male/man_male_38.ogg"
   },
   {
     "voice_id": "man_male_39",
@@ -4955,7 +4955,7 @@
     ],
     "original_file": "0A02BBAA.ogg",
     "text": "Da seid ihr ja. Wohin seid ihr denn verschwunden? Nein, unwichtig.",
-    "audio_file": "de\\man_male\\man_male_39.ogg"
+    "audio_file": "de/man_male/man_male_39.ogg"
   },
   {
     "voice_id": "man_male_40",
@@ -5006,7 +5006,7 @@
     ],
     "original_file": "0A0239F8.ogg",
     "text": "Vielleicht folgen noch andere Dinosaurons in der Totenstadt seinem Willen.",
-    "audio_file": "de\\man_male\\man_male_40.ogg"
+    "audio_file": "de/man_male/man_male_40.ogg"
   },
   {
     "voice_id": "man_male_41",
@@ -5024,7 +5024,7 @@
     ],
     "original_file": "0A01FA5A.ogg",
     "text": "Ich bin froh, dass ihr überlebt habt. So viele unserer Freunde mussten ihr leben lassen.",
-    "audio_file": "de\\man_male\\man_male_41.ogg"
+    "audio_file": "de/man_male/man_male_41.ogg"
   },
   {
     "voice_id": "man_male_42",
@@ -5121,7 +5121,7 @@
     ],
     "original_file": "0A01F537.ogg",
     "text": "Hört nicht auf Horns verzweifelte Worte. Sie sind nicht mehr als oberflächlich.",
-    "audio_file": "de\\man_male\\man_male_42.ogg"
+    "audio_file": "de/man_male/man_male_42.ogg"
   },
   {
     "voice_id": "man_male_43",
@@ -5139,7 +5139,7 @@
     ],
     "original_file": "0A020220.ogg",
     "text": "Überbringt dem König das Friedensangebot meines Herrn.",
-    "audio_file": "de\\man_male\\man_male_43.ogg"
+    "audio_file": "de/man_male/man_male_43.ogg"
   },
   {
     "voice_id": "man_male_44",
@@ -5159,7 +5159,7 @@
     ],
     "original_file": "0A02DA46.ogg",
     "text": "Mein Volk hat keine Angst vor dem Kampf. Die Suhala lieben die Schlacht. Sie weichen nicht vor ihr zurück.",
-    "audio_file": "de\\man_male\\man_male_44.ogg"
+    "audio_file": "de/man_male/man_male_44.ogg"
   },
   {
     "voice_id": "man_male_45",
@@ -5183,7 +5183,7 @@
     ],
     "original_file": "0A0299C7.ogg",
     "text": "Ich hoffe, ich sorge mich vergebens. Aber meine Instinkte sagen mir, dass etwas nicht stimmt.",
-    "audio_file": "de\\man_male\\man_male_45.ogg"
+    "audio_file": "de/man_male/man_male_45.ogg"
   },
   {
     "voice_id": "man_male_46",
@@ -5203,7 +5203,7 @@
     ],
     "original_file": "0A020F9D.ogg",
     "text": "Wenden wir uns wieder der Heilung dieses Waldes zu.",
-    "audio_file": "de\\man_male\\man_male_46.ogg"
+    "audio_file": "de/man_male/man_male_46.ogg"
   },
   {
     "voice_id": "man_male_47",
@@ -5223,7 +5223,7 @@
     ],
     "original_file": "0A02C8C2.ogg",
     "text": "Die Lage ist verzweifelt. Meine Männer und viele andere sind drinnen gefangen und Gräuetaten ausgesetzt.",
-    "audio_file": "de\\man_male\\man_male_47.ogg"
+    "audio_file": "de/man_male/man_male_47.ogg"
   },
   {
     "voice_id": "man_male_48",
@@ -5249,7 +5249,7 @@
     ],
     "original_file": "0A0297ED.ogg",
     "text": "Die große Oststraße hat in den letzten Tagen mehr Reisende als üblich gesehen.",
-    "audio_file": "de\\man_male\\man_male_48.ogg"
+    "audio_file": "de/man_male/man_male_48.ogg"
   },
   {
     "voice_id": "man_male_49",
@@ -5269,7 +5269,7 @@
     ],
     "original_file": "0A01FEAA.ogg",
     "text": "Dann müssen wir Uschkbal, den Aufseher, finden. Er kann erreichen, was wir wollen.",
-    "audio_file": "de\\man_male\\man_male_49.ogg"
+    "audio_file": "de/man_male/man_male_49.ogg"
   },
   {
     "voice_id": "man_male_50",
@@ -5289,7 +5289,7 @@
     ],
     "original_file": "0A029783.ogg",
     "text": "Aber derartige Überlegungen müssen warten, denn der Winter naht und der Herbst verweilt nicht.",
-    "audio_file": "de\\man_male\\man_male_50.ogg"
+    "audio_file": "de/man_male/man_male_50.ogg"
   },
   {
     "voice_id": "orc_1",
@@ -5321,7 +5321,7 @@
     ],
     "original_file": "0A014FCE.ogg",
     "text": "Ich hätte diese Arbeit jemand anderem geben können, aber ich habe sie extra für dich reserviert.",
-    "audio_file": "de\\orc\\orc_1.ogg"
+    "audio_file": "de/orc/orc_1.ogg"
   },
   {
     "voice_id": "orc_2",
@@ -5339,7 +5339,7 @@
     ],
     "original_file": "0A02B17A.ogg",
     "text": "Ihr habt euch als vertrauenswürdig erwiesen. Daher möchte ich euch nun um eure Hilfe bitten.",
-    "audio_file": "de\\orc\\orc_2.ogg"
+    "audio_file": "de/orc/orc_2.ogg"
   },
   {
     "voice_id": "orc_3",
@@ -5357,7 +5357,7 @@
     ],
     "original_file": "0A01B8B0.ogg",
     "text": "Bringt mir eine Grockblase oder ich erzähle euch gar nichts.",
-    "audio_file": "de\\orc\\orc_3.ogg"
+    "audio_file": "de/orc/orc_3.ogg"
   },
   {
     "voice_id": "orc_4",
@@ -5375,7 +5375,7 @@
     ],
     "original_file": "0A02D291.ogg",
     "text": "Es wird sich nichts ändern, das wisst ihr bereits. Aber solange ich das hinauszögere, wird Snita mich peinigen.",
-    "audio_file": "de\\orc\\orc_4.ogg"
+    "audio_file": "de/orc/orc_4.ogg"
   },
   {
     "voice_id": "orc_5",
@@ -5393,7 +5393,7 @@
     ],
     "original_file": "0A023712.ogg",
     "text": "Könnte ich mich noch rühren? Wärt ihr längst tot?",
-    "audio_file": "de\\orc\\orc_5.ogg"
+    "audio_file": "de/orc/orc_5.ogg"
   },
   {
     "voice_id": "orc_6",
@@ -5411,7 +5411,7 @@
     ],
     "original_file": "0A0203B8.ogg",
     "text": "Ihr, ihr werdet das Werkzeug meiner Rache sein. Kommt näher. Ich werde euch alles erzählen.",
-    "audio_file": "de\\orc\\orc_6.ogg"
+    "audio_file": "de/orc/orc_6.ogg"
   },
   {
     "voice_id": "troll_1",
@@ -5431,6 +5431,6 @@
     ],
     "original_file": "0A02BD6A.ogg",
     "text": "Habt ihr mir nicht zugehört? Ich werde meine Worte nicht wiederholen!",
-    "audio_file": "de\\troll\\troll_1.ogg"
+    "audio_file": "de/troll/troll_1.ogg"
   }
 ]
