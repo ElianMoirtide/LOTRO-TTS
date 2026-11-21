@@ -453,7 +453,9 @@ class LotroSpeaker:
         else:
             self.model = self.model.to(self.device)
         tok_note = " | audio_tokenizer: cpu" if (self.device == "cuda" and self.low_vram) else ""
-        print(f"OmniVoice model loaded successfully (dtype: {model_dtype}{tok_note})!")
+        first_steps, cont_steps = self._get_diffusion_step_counts()
+        step_note = f" | steps: {first_steps}/{cont_steps}" if (self.low_vram or self.device == "cpu") else ""
+        print(f"OmniVoice model loaded successfully (dtype: {model_dtype}{tok_note}{step_note})!")
 
         # Cache of pre-encoded VoiceClonePrompt objects & reference audio durations
         self._prompt_cache = {}
@@ -1083,6 +1085,12 @@ class LotroSpeaker:
         pad = np.zeros(int(0.08 * sample_rate), dtype=np.float32)
         return np.concatenate([wav, pad])
 
+    def _get_diffusion_step_counts(self) -> tuple[int, int]:
+        """Returns (first_or_short_steps, continuation_steps) tuned to the compute profile."""
+        if getattr(self, "low_vram", False) or getattr(self, "device", "cpu") == "cpu":
+            return 16, 18
+        return 20, 26
+
     @torch.inference_mode()
     def _synthesize_chunk(self, text_chunk, voice_id, ref_lang, ref_audio, ref_text, lang, category, num_step=20):
         """
@@ -1467,10 +1475,11 @@ class LotroSpeaker:
                 sentences = self._split_dialogue_chunks(text, lang=lang)
 
                 # If short text (1 sentence and < 140 chars), generate directly and play from RAM immediately
+                first_steps, _ = self._get_diffusion_step_counts()
                 if len(sentences) <= 1 and len(text) < 140:
                     single_text = sentences[0] if sentences else text
                     audio_data = self._synthesize_chunk(
-                        single_text, voice_id, ref_lang, ref_audio, ref_text, lang, category, num_step=20
+                        single_text, voice_id, ref_lang, ref_audio, ref_text, lang, category, num_step=first_steps
                     )
                     if self._active_stop_event.is_set():
                         return None
@@ -1612,14 +1621,15 @@ class LotroSpeaker:
         play_t = threading.Thread(target=player_thread, daemon=True)
         play_t.start()
 
+        first_steps, cont_steps = self._get_diffusion_step_counts()
         try:
             for i, sent in enumerate(sentences):
                 if self._active_stop_event.is_set():
                     print("  [LOTRO-TTS] Synthesis canceled.")
                     break
 
-                # First sentence uses num_step=20 for crisp fast time-to-first-sound; subsequent use 26
-                step_count = 20 if i == 0 else 26
+                # Standard CUDA uses 20/26 steps; Low-End GPU & CPU use 16/18 for faster response
+                step_count = first_steps if i == 0 else cont_steps
                 chunk = self._synthesize_chunk(
                     sent, voice_id, ref_lang, ref_audio, ref_text, lang, category, num_step=step_count
                 )
