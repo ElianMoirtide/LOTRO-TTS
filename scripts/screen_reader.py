@@ -584,11 +584,15 @@ class LotroScreenReader:
                     offset=(cx1, cy1),
                     player_info=player_info,
                 )
-                if res.get("final_text") and (res.get("title") or res.get("window_box")):
+                # Only trust the cropped fast-path if we got a verified DB match with a non-empty title.
+                # If the dialog moved, resized, or has a different layout (e.g. object/riddle quests),
+                # the stale crop can clip the title bar and misread a body line as the title -> fall back
+                # to the anchor-verified full-screen scan so we never return truncated OCR from a stale box.
+                if res.get("final_text") and (res.get("title") or "").strip() and res.get("db_text"):
                     print(f"[LotroScreenReader] Fast-path cropped dialog scan: '{res['title']}' ({lang.upper()})")
                     return res
 
-            # Dialog was moved or closed -> invalidate stale cache before full-screen scan
+            # Dialog moved, resized, closed, or did not match DB -> invalidate stale cache before full-screen scan
             self.cached_window_box = None
             self.cached_title_strip = None
 

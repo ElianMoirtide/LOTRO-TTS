@@ -997,6 +997,36 @@ class LotroPipelineService:
                 break
         return drained
 
+    def _save_last_scan_screenshot(self, screen_img) -> None:
+        """Saves a downscaled JPEG of the most recent captured game frame for optional in-app bug reports."""
+        try:
+            from PIL import Image
+            import numpy as np
+
+            if isinstance(screen_img, Image.Image):
+                pil_img = screen_img.convert("RGB")
+            elif isinstance(screen_img, np.ndarray):
+                arr = screen_img
+                if arr.ndim == 3 and arr.shape[2] == 4:
+                    arr = arr[:, :, :3]
+                pil_img = Image.fromarray(arr).convert("RGB")
+            else:
+                return
+
+            max_w = 1280
+            if pil_img.width > max_w:
+                new_h = max(1, int(round(pil_img.height * (max_w / float(pil_img.width)))))
+                pil_img = pil_img.resize((max_w, new_h), Image.Resampling.LANCZOS)
+
+            cache_dir = Path(__file__).resolve().parent.parent / "cache"
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            tmp_path = cache_dir / "last_scan.jpg.tmp"
+            out_path = cache_dir / "last_scan.jpg"
+            pil_img.save(tmp_path, format="JPEG", quality=75, optimize=True)
+            tmp_path.replace(out_path)
+        except Exception:
+            pass
+
     def _resolve_dialogue_from_capture(
         self,
         screen_img,
@@ -1010,6 +1040,7 @@ class LotroPipelineService:
         expected_item_id: Optional[int] = None,
     ) -> Optional[tuple[str, str, str]]:
         """Runs OCR, lotro.db resolution, and optional translation on a captured screenshot."""
+        self._save_last_scan_screenshot(screen_img)
         ocr_lang = active_client_lang.upper()
         logger.info(f"Scanning screen for quest / instance dialog (OCR lang: {ocr_lang})...")
         with self._ocr_lock:

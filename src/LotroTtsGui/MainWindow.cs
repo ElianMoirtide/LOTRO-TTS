@@ -1690,8 +1690,17 @@ namespace LotroTtsGui
                         }
                     }
 
-                    lblEnvStatus.Text = $"Ready ({hw})";
-                    lblEnvStatus.Foreground = greenOk;
+                    bool hasFfmpeg = IsFfmpegAvailable();
+                    if (hasFfmpeg)
+                    {
+                        lblEnvStatus.Text = $"Ready ({hw})";
+                        lblEnvStatus.Foreground = greenOk;
+                    }
+                    else
+                    {
+                        lblEnvStatus.Text = $"FFmpeg Missing ({hw} — Click Setup TTS)";
+                        lblEnvStatus.Foreground = amberWarn;
+                    }
                 }
                 else
                 {
@@ -2318,7 +2327,8 @@ namespace LotroTtsGui
                 TtsLang = GetSelectedCode(cmbTtsLang, "de"),
                 NarratorMode = chkNarratorMode?.IsChecked ?? false,
                 ReportEndpointOverride = savedReportEndpoint,
-                RecentLogExcerpt = logExcerpt
+                RecentLogExcerpt = logExcerpt,
+                LastScanScreenshotPath = Path.Combine(baseDir, "cache", "last_scan.jpg")
             };
 
             var dlg = new ReportDialog(lastVoiceReportContext, hostMeta);
@@ -2327,6 +2337,35 @@ namespace LotroTtsGui
             {
                 AppendLog($"[REPORT] GitHub Issue #{dlg.SubmittedIssueNumber} submitted: {dlg.SubmittedIssueUrl}", greenOk);
             }
+        }
+
+        private bool IsFfmpegAvailable()
+        {
+            string exeName = OperatingSystem.IsWindows() ? "ffmpeg.exe" : "ffmpeg";
+            string pySubdir = OperatingSystem.IsWindows() ? "win64" : "linux64";
+            string pyDir = Path.Combine(baseDir, "python", pySubdir);
+
+            if (File.Exists(Path.Combine(pyDir, "Scripts", exeName)) ||
+                File.Exists(Path.Combine(pyDir, "bin", exeName)) ||
+                File.Exists(Path.Combine(pyDir, exeName)))
+            {
+                return true;
+            }
+
+            string? pathEnv = Environment.GetEnvironmentVariable("PATH");
+            if (!string.IsNullOrWhiteSpace(pathEnv))
+            {
+                foreach (string dir in pathEnv.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+                {
+                    try
+                    {
+                        if (File.Exists(Path.Combine(dir.Trim(), exeName)))
+                            return true;
+                    }
+                    catch { }
+                }
+            }
+            return false;
         }
 
         private void SendServiceIpcCommand(string command)

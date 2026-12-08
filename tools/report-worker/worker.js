@@ -17,7 +17,9 @@ const LABELS_BY_TYPE = {
   general_bug: ["bug", "user-report"],
 };
 
-const MAX_BODY_BYTES = 24 * 1024;
+const MAX_BODY_BYTES = 650 * 1024;
+const MAX_SCREENSHOT_B64_CHARS = 550 * 1024;
+const SCREENSHOT_BRANCH = "report-assets";
 const RATE_LIMIT_WINDOW_SEC = 600; // 10 minutes
 const RATE_LIMIT_MAX_REQUESTS = 5;
 
@@ -97,7 +99,59 @@ async function githubFetch(env, path, options = {}) {
   return res;
 }
 
-function buildIssueContent(report) {
+async function uploadScreenshotToGitHub(env, repo, b64Data) {
+  if (!b64Data || typeof b64Data !== "string") return null;
+  const cleaned = b64Data.replace(/\s+/g, "");
+  if (cleaned.length < 100 || cleaned.length > MAX_SCREENSHOT_B64_CHARS) return null;
+  if (!/^[A-Za-z0-9+/=]+$/.test(cleaned)) return null;
+
+  try {
+    // Ensure the dedicated screenshot branch exists (created lazily from default branch)
+    const refCheck = await githubFetch(env, `/repos/${repo}/git/ref/heads/${SCREENSHOT_BRANCH}`);
+    if (refCheck.status === 404) {
+      const repoRes = await githubFetch(env, `/repos/${repo}`);
+      if (!repoRes.ok) return null;
+      const repoJson = await repoRes.json();
+      const defaultBranch = repoJson.default_branch || "main";
+      const baseRefRes = await githubFetch(env, `/repos/${repo}/git/ref/heads/${defaultBranch}`);
+      if (!baseRefRes.ok) return null;
+      const baseRefJson = await baseRefRes.json();
+      const baseSha = baseRefJson?.object?.sha;
+      if (!baseSha) return null;
+
+      await githubFetch(env, `/repos/${repo}/git/refs`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          ref: `refs/heads/${SCREENSHOT_BRANCH}`,
+          sha: baseSha,
+        }),
+      });
+    }
+
+    const now = new Date();
+    const stamp = now.toISOString().replace(/[:.]/g, "-");
+    const rand = Math.random().toString(36).slice(2, 8);
+    const filePath = `screenshots/${stamp}-${rand}.jpg`;
+
+    const putRes = await githubFetch(env, `/repos/${repo}/contents/${filePath}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        message: `Add user report screenshot (${stamp})`,
+        content: cleaned,
+        branch: SCREENSHOT_BRANCH,
+      }),
+    });
+
+    if (!putRes.ok) return null;
+    return `https://raw.githubusercontent.com/${repo}/${SCREENSHOT_BRANCH}/${filePath}`;
+  } catch {
+    return null;
+  }
+}
+
+function buildIssueContent(report, screenshotUrl = null) {
   const rType = report.report_type;
   const appVer = cleanStr(report.app_version, 40) || "unknown";
   const dbVer = cleanStr(report.db_version, 40) || "unknown";
@@ -186,6 +240,15 @@ function buildIssueContent(report) {
 
   lines.push("", "### Description / Notes", "", notes || "_No additional notes provided._");
 
+  if (screenshotUrl) {
+    lines.push(
+      "",
+      "### Attached Game Screenshot",
+      "",
+      `![Game Screenshot](${screenshotUrl})`
+    );
+  }
+
   if (logExcerpt) {
     lines.push(
       "",
@@ -214,6 +277,22 @@ function buildIssueContent(report) {
   }
   if (notes) {
     commentLines.push("", notes);
+  }
+  if (screenshotUrl) {
+    commentLines.push("", `![Game Screenshot](${screenshotUrl})`);
+  }
+  if (logExcerpt) {
+    commentLines.push(
+      "",
+      "<details>",
+      "<summary>Attached Log Excerpt (sanitized)</summary>",
+      "",
+      "```text",
+      logExcerpt,
+      "```",
+      "",
+      "</details>"
+    );
   }
 
   return {
@@ -285,7 +364,10 @@ export default {
     }
 
     const repo = env.GITHUB_REPO;
-    const { issueTitle, issueBody, commentBody, labels, dedupQuery } = buildIssueContent(report);
+    const screenshotUrl = report.screenshot_base64
+      ? await uploadScreenshotToGitHub(env, repo, report.screenshot_base64)
+      : null;
+    const { issueTitle, issueBody, commentBody, labels, dedupQuery } = buildIssueContent(report, screenshotUrl);
 
     // Deduplicate open voice_quality / npc_metadata reports by appending a comment
     if (dedupQuery) {

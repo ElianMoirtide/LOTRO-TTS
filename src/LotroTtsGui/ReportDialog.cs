@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.IO;
 using System.Net.Http;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -101,6 +102,7 @@ namespace LotroTtsGui
         public bool NarratorMode { get; set; }
         public string ReportEndpointOverride { get; set; } = "";
         public string RecentLogExcerpt { get; set; } = "";
+        public string LastScanScreenshotPath { get; set; } = "";
 
         public static string DetectOsSummary()
         {
@@ -167,6 +169,7 @@ namespace LotroTtsGui
         private TextBox txtPronSuggestion = null!;
         private TextBox txtSummary = null!;
         private CheckBox chkIncludeLog = null!;
+        private CheckBox chkIncludeScreenshot = null!;
         private TextBox txtNotes = null!;
 
         private Border statusBanner = null!;
@@ -373,16 +376,32 @@ namespace LotroTtsGui
             summaryWrap.Children.Add(CreateFieldLabel("Short Summary / Issue Title"));
             summaryWrap.Children.Add(txtSummary);
             pnlBugFields.Children.Add(summaryWrap);
+            formStack.Children.Add(pnlBugFields);
 
+            // Diagnostic Attachments (available for all report types)
+            var attachStack = new StackPanel { Spacing = 4 };
             chkIncludeLog = new CheckBox
             {
                 Content = "Attach recent console log (last 40 lines; home paths are replaced with <USER_HOME>)",
-                IsChecked = !voiceCtx.HasVoiceData,
+                IsChecked = true,
                 Foreground = textLight,
                 FontSize = 11.5
             };
-            pnlBugFields.Children.Add(chkIncludeLog);
-            formStack.Children.Add(pnlBugFields);
+            attachStack.Children.Add(chkIncludeLog);
+
+            bool hasScreenshot = HasAvailableScreenshot();
+            chkIncludeScreenshot = new CheckBox
+            {
+                Content = hasScreenshot
+                    ? "Attach last scanned game screenshot (helps diagnose OCR / dialog issues)"
+                    : "Attach last scanned game screenshot (no scan captured yet)",
+                IsChecked = hasScreenshot,
+                IsEnabled = hasScreenshot,
+                Foreground = hasScreenshot ? textLight : textMuted,
+                FontSize = 11.5
+            };
+            attachStack.Children.Add(chkIncludeScreenshot);
+            formStack.Children.Add(attachStack);
 
             // Free-text Description / Notes
             var notesStack = new StackPanel { Spacing = 4 };
@@ -556,14 +575,6 @@ namespace LotroTtsGui
             pnlNpcCorrection.IsVisible = rType == "npc_metadata";
             pnlPronFields.IsVisible = rType == "pronunciation";
             pnlBugFields.IsVisible = rType is "general_bug" or "pronunciation";
-            if (rType == "general_bug")
-            {
-                chkIncludeLog.IsVisible = true;
-            }
-            else
-            {
-                chkIncludeLog.IsVisible = false;
-            }
         }
 
         private void ShowStatus(string message, IBrush color, bool showIssueBtn)
@@ -605,9 +616,41 @@ namespace LotroTtsGui
             return true;
         }
 
+        private bool HasAvailableScreenshot()
+        {
+            try
+            {
+                if (string.IsNullOrWhiteSpace(hostMeta.LastScanScreenshotPath))
+                    return false;
+                var fi = new FileInfo(hostMeta.LastScanScreenshotPath);
+                return fi.Exists && fi.Length > 0 && fi.Length <= 400 * 1024;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private string GetScreenshotBase64()
+        {
+            if (chkIncludeScreenshot.IsChecked != true || !HasAvailableScreenshot())
+                return "";
+            try
+            {
+                byte[] bytes = File.ReadAllBytes(hostMeta.LastScanScreenshotPath);
+                if (bytes.Length == 0 || bytes.Length > 400 * 1024)
+                    return "";
+                return Convert.ToBase64String(bytes);
+            }
+            catch
+            {
+                return "";
+            }
+        }
+
         private string GetSanitizedLogExcerpt()
         {
-            if (SelectedReportType != "general_bug" || chkIncludeLog.IsChecked != true)
+            if (chkIncludeLog.IsChecked != true)
                 return "";
             if (string.IsNullOrWhiteSpace(hostMeta.RecentLogExcerpt))
                 return "";
@@ -778,6 +821,7 @@ namespace LotroTtsGui
                     ["summary"] = (txtSummary.Text ?? "").Trim(),
                     ["notes"] = (txtNotes.Text ?? "").Trim(),
                     ["log_excerpt"] = GetSanitizedLogExcerpt(),
+                    ["screenshot_base64"] = GetScreenshotBase64(),
                 };
 
                 string json = JsonSerializer.Serialize(payload);
