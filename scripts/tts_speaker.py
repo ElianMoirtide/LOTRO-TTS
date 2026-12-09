@@ -225,6 +225,154 @@ def _normalize_dialogue_for_tts(text: str, lang: str = "de") -> str:
     return re.sub(r" *\n *", "\n", s).strip()
 
 
+_QUOTE_PAIRS = {
+    "'": "'\u2019",
+    '"': '"\u201d',
+    "\u201e": "\u201c\u201d",   # „ ... “ (German)
+    "\u201c": "\u201d",         # “ ... ”
+    "\u00ab": "\u00bb",         # « ... » (French)
+    "\u2018": "\u2019",         # ‘ ... ’
+    "\u201a": "\u2018\u2019",   # ‚ ... ‘
+    "\u2039": "\u203a",         # ‹ ... ›
+}
+_OPEN_QUOTES = "".join(_QUOTE_PAIRS.keys())
+_ALL_QUOTES = _OPEN_QUOTES + "".join(_QUOTE_PAIRS.values())
+_SPEECH_END_PUNCT = ".,!?;:\u2026-\u2014\u2013"
+_OPEN_PREV_OK = " \t([\u2014\u2013:"
+_FIRST_PERSON_RE = re.compile(
+    r"\$\{PLAYER|\bI(?:'m|'ve|'ll|'d)?\b|\b[Jj]'"
+    r"|\b(?i:me|my|mine|myself|we|our|ours|us|ich|mich|mir|mein|meine|meinen|meinem|meiner|wir|uns|unser|unsere"
+    r"|euch|euer|eure|euren|eurem|eurer"
+    r"|je|moi|nous|notre|nos|yo|m\u00ed|nosotros|nuestro|nuestra)\b"
+)
+
+
+def _clean_segment(text: str) -> str:
+    s = (text or "").strip()
+    s = re.sub(r"^[,;:\s\u2014\u2013-]+", "", s)
+    s = re.sub(r"[\s\u2014\u2013-]+$", "", s)
+    return s.strip()
+
+
+def _is_valid_closer(para: str, i: int, opener: str) -> bool:
+    """Closing quote must end a word; ASCII apostrophes additionally need preceding punctuation
+    so contractions/possessives ("Thorin's", "dwarves' hall", "j'aimerais") never close speech."""
+    c = para[i]
+    if c not in _QUOTE_PAIRS[opener]:
+        return False
+    nxt = para[i + 1] if i + 1 < len(para) else ""
+    if nxt and (nxt.isalnum() or nxt == "_"):
+        return False
+    prev = para[i - 1] if i > 0 else ""
+    if opener == "\u00ab" or opener == "\u2039":
+        return True
+    if not prev or prev.isspace():
+        return False
+    if c in ("'", "\u2019") and opener in ("'", "\u2018", "\u201a"):
+        return prev in _SPEECH_END_PUNCT or nxt == ""
+    return True
+
+
+def _split_narration_segments(text: str) -> list[tuple[str, bool]]:
+    """
+    Splits LOTRO dialogue text into ordered (segment, is_narration) parts.
+    Quoted speech ('...', "...", „...“, «...») -> NPC voice; unquoted stage directions -> narrator.
+    Handles LOTRO conventions: multi-paragraph quotes (closing quote only on the last paragraph,
+    optionally re-opened at each paragraph start), nested quotes inside speech, and short quoted
+    names inside narration ('Prancing Pony'), which stay with the narrator.
+    Returns [] when the text is not mixed (pure speech or pure monologue without any quotes),
+    so legacy quests without quotation marks keep using the NPC voice for everything.
+    """
+    s = (text or "").strip()
+    if not s or not any(q in s for q in _OPEN_QUOTES):
+        return []
+
+    segments: list[tuple[str, bool]] = []
+
+    def emit(seg: str, narr: bool):
+        seg = _clean_segment(seg)
+        if seg and re.search(r"\w", seg):
+            segments.append((seg, narr))
+
+    carry_opener = ""
+    for para in [p.strip() for p in s.split("\n") if p.strip()]:
+        n = len(para)
+        i = 0
+        narr_start = 0      # start of pending narration text (emitted lazily)
+        opener = ""
+        open_pos = -1
+        carried = False
+
+        if carry_opener:
+            # Continuation of a multi-paragraph quote (paragraph may re-open with the same quote mark)
+            opener, carried = carry_opener, True
+            i = 1 if para[0] in _OPEN_QUOTES else 0
+            open_pos = i - 1
+
+        while i < n:
+            c = para[i]
+            if not opener:
+                if c in _OPEN_QUOTES and (i == 0 or para[i - 1] in _OPEN_PREV_OK):
+                    nxt = para[i + 1] if i + 1 < n else ""
+                    if nxt and (not nxt.isspace() or c in ("\u00ab", "\u2039")):
+                        opener, open_pos, carried = c, i, False
+            elif _is_valid_closer(para, i, opener):
+                inner = para[open_pos + 1:i]
+                is_name = (
+                    not carried and open_pos > 0
+                    and len(inner.split()) <= 4
+                    and not re.search(r"[.!?,;:\u2026]", inner)
+                )
+                if not is_name:
+                    # Short quoted titles/names inside narration ('Prancing Pony') stay with the narrator
+                    if not carried:
+                        emit(para[narr_start:open_pos], True)
+                    emit(inner, False)
+                    narr_start = i + 1
+                opener, open_pos, carried = "", -1, False
+            i += 1
+
+        if opener:
+            sentence_start = not para[narr_start:open_pos].strip() or re.search(
+                r"[.!?:\u2026]\s*$", para[narr_start:open_pos] if open_pos > 0 else ""
+            )
+            if not carried and open_pos > 0 and not sentence_start:
+                # Quote opened mid-sentence but never closed -> treat the quote mark literally
+                emit(para[narr_start:], True)
+                carry_opener = ""
+            else:
+                if not carried:
+                    emit(para[narr_start:open_pos], True)
+                emit(para[open_pos + 1:], False)
+                carry_opener = opener
+        else:
+            emit(para[narr_start:], True)
+            carry_opener = ""
+
+    # LOTRO texts sometimes omit the opening quote on the first paragraph. Stage directions are always
+    # third person, so unquoted text addressing the player in first person is reclassified as speech.
+    segments = [
+        (seg, False) if narr and _FIRST_PERSON_RE.search(seg) else (seg, narr)
+        for seg, narr in segments
+    ]
+
+    has_speech = any(not narr for _, narr in segments)
+    has_narration = any(narr and len(re.sub(r"\W+", "", seg)) >= 3 for seg, narr in segments)
+    if not (has_speech and has_narration):
+        return []
+
+    merged: list[tuple[str, bool]] = []
+    for seg, narr in segments:
+        seg = seg.strip(_ALL_QUOTES + " ") if not narr else seg
+        if not seg or not re.search(r"\w", seg):
+            continue
+        if merged and merged[-1][1] == narr:
+            merged[-1] = (f"{merged[-1][0]} {seg}".strip(), narr)
+        else:
+            merged.append((seg, narr))
+    return merged if len({nr for _, nr in merged}) > 1 else []
+
+
 class WarmAudioPlayer:
     """
     Persistent real-time audio stream player. Keeps an active WASAPI/ALSA/PulseAudio
@@ -1444,6 +1592,33 @@ class LotroSpeaker:
                 cache_dir = self.base_dir / "cache" / "audio"
                 cache_dir.mkdir(parents=True, exist_ok=True)
 
+                # Mixed narration: quoted speech -> NPC voice, unquoted stage directions -> narrator voice
+                mix_plan = None
+                if (
+                    getattr(self, "mixed_narration", True)
+                    and not use_narrator_mode
+                    and category != "narrator"
+                ):
+                    segments = _split_narration_segments(text)
+                    if segments:
+                        try:
+                            ref_l = lang if lang in self.indices and self.indices[lang] else "en"
+                            nv_info = self.by_voice_id.get(ref_l, {}).get(active_narrator_voice)
+                            narr_category = nv_info.get("category", "narrator") if nv_info else "narrator"
+                            n_voice = self.select_voice_template(
+                                narr_category, lang=lang, seed_key="narrator", preferred_voice_id=active_narrator_voice
+                            )
+                            if n_voice[0] != voice_id:
+                                mix_plan = (segments, n_voice, narr_category)
+                        except Exception as e:
+                            print(f"  Notice: Narrator voice for mixed narration unavailable ({e}); using NPC voice only.")
+                if mix_plan:
+                    n_ref_audio = mix_plan[1][1]
+                    n_mtime = int(n_ref_audio.stat().st_mtime) if n_ref_audio.exists() else 0
+                    mix_tag = f"_mix_{mix_plan[1][0]}_{n_ref_audio.name}_{n_mtime}"
+                else:
+                    mix_tag = ""
+
                 # Refresh live config before hashing so speed slider changes immediately affect cache key
                 self._get_speed_factor()
                 speed_tag = f"_spd{self.speed}" if self.speed != 100 else ""
@@ -1452,7 +1627,7 @@ class LotroSpeaker:
                 ref_mtime = int(ref_audio.stat().st_mtime) if ref_audio.exists() else 0
                 ref_text_hash = hashlib.md5((ref_text or "").encode("utf-8")).hexdigest()[:8]
                 text_hash = hashlib.md5(
-                    f"{SPEAKER_ENGINE_VERSION}_{voice_id}_{ref_audio.name}_{ref_mtime}_{ref_text_hash}_{lang}{speed_tag}_{text}".encode("utf-8")
+                    f"{SPEAKER_ENGINE_VERSION}_{voice_id}_{ref_audio.name}_{ref_mtime}_{ref_text_hash}_{lang}{speed_tag}{mix_tag}_{text}".encode("utf-8")
                 ).hexdigest()
                 cached_wav = Path(output_path) if output_path else (cache_dir / f"{text_hash}.wav")
 
@@ -1472,6 +1647,25 @@ class LotroSpeaker:
                     return None
 
                 # 2. STREAMING OR DIRECT SYNTHESIS
+                if mix_plan:
+                    segments, n_voice, narr_category = mix_plan
+                    n_voice_id, n_ref_audio, n_ref_text, n_ref_lang = n_voice
+                    npc_tuple = (voice_id, ref_lang, ref_audio, ref_text, category)
+                    narr_tuple = (n_voice_id, n_ref_lang, n_ref_audio, n_ref_text, narr_category)
+                    mix_sentences, mix_voices = [], []
+                    for seg_text, is_narr in segments:
+                        for sent in self._split_dialogue_chunks(seg_text, lang=lang):
+                            mix_sentences.append(sent)
+                            mix_voices.append(narr_tuple if is_narr else npc_tuple)
+                    if mix_sentences:
+                        n_narr = sum(1 for _, nr in segments if nr)
+                        print(f"  Mixed narration: {len(segments) - n_narr} speech + {n_narr} narrator segment(s) (narrator voice: {n_voice_id})")
+                        self._stream_speech(
+                            mix_sentences, voice_id, ref_lang, ref_audio, ref_text, lang, category, cached_wav,
+                            wait=wait, chunk_voices=mix_voices,
+                        )
+                        return cached_wav
+
                 sentences = self._split_dialogue_chunks(text, lang=lang)
 
                 # If short text (1 sentence and < 140 chars), generate directly and play from RAM immediately
@@ -1510,8 +1704,9 @@ class LotroSpeaker:
                     except Exception:
                         pass
 
-    def _stream_speech(self, sentences, voice_id, ref_lang, ref_audio, ref_text, lang, category, final_cached_wav, wait: bool = False):
-        """Generates and plays sentences sequentially with zero wait-time between chunks and instant cancellation support."""
+    def _stream_speech(self, sentences, voice_id, ref_lang, ref_audio, ref_text, lang, category, final_cached_wav, wait: bool = False, chunk_voices=None):
+        """Generates and plays sentences sequentially with zero wait-time between chunks and instant cancellation support.
+        Optional chunk_voices: per-sentence (voice_id, ref_lang, ref_audio, ref_text, category) tuples for mixed narration."""
         import queue
 
         audio_queue = queue.Queue()
@@ -1630,9 +1825,16 @@ class LotroSpeaker:
 
                 # Standard CUDA uses 20/26 steps; Low-End GPU & CPU use 16/18 for faster response
                 step_count = first_steps if i == 0 else cont_steps
+                if chunk_voices:
+                    c_voice_id, c_ref_lang, c_ref_audio, c_ref_text, c_category = chunk_voices[i]
+                else:
+                    c_voice_id, c_ref_lang, c_ref_audio, c_ref_text, c_category = voice_id, ref_lang, ref_audio, ref_text, category
                 chunk = self._synthesize_chunk(
-                    sent, voice_id, ref_lang, ref_audio, ref_text, lang, category, num_step=step_count
+                    sent, c_voice_id, c_ref_lang, c_ref_audio, c_ref_text, lang, c_category, num_step=step_count
                 )
+                # Short natural pause whenever the speaker switches between NPC and narrator
+                if chunk_voices and i > 0 and chunk_voices[i][0] != chunk_voices[i - 1][0] and chunk is not None:
+                    chunk = np.concatenate([np.zeros(int(0.22 * 24000), dtype=np.asarray(chunk).dtype), chunk])
                 if self._active_stop_event.is_set():
                     print("  [LOTRO-TTS] Synthesis canceled after chunk.")
                     break

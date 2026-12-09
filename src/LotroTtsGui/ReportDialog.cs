@@ -168,13 +168,14 @@ namespace LotroTtsGui
         private TextBox txtPronWord = null!;
         private TextBox txtPronSuggestion = null!;
         private TextBox txtSummary = null!;
-        private CheckBox chkIncludeLog = null!;
         private CheckBox chkIncludeScreenshot = null!;
         private TextBox txtNotes = null!;
 
         private Border statusBanner = null!;
         private TextBlock lblStatus = null!;
         private Button btnOpenIssue = null!;
+        private Button btnCopyLink = null!;
+        private TextBox txtIssueUrl = null!;
         private Button btnSubmit = null!;
         private Button btnOpenGitHub = null!;
         private Button btnCopy = null!;
@@ -378,23 +379,22 @@ namespace LotroTtsGui
             pnlBugFields.Children.Add(summaryWrap);
             formStack.Children.Add(pnlBugFields);
 
-            // Diagnostic Attachments (available for all report types)
+            // Diagnostic Attachments (console log is always included; screenshot is opt-out when available)
             var attachStack = new StackPanel { Spacing = 4 };
-            chkIncludeLog = new CheckBox
+            attachStack.Children.Add(new TextBlock
             {
-                Content = "Attach recent console log (last 40 lines; home paths are replaced with <USER_HOME>)",
-                IsChecked = true,
-                Foreground = textLight,
-                FontSize = 11.5
-            };
-            attachStack.Children.Add(chkIncludeLog);
+                Text = "Diagnostic log (last 40 console lines; home paths anonymized) is always attached automatically.",
+                FontSize = 11,
+                Foreground = textMuted,
+                TextWrapping = TextWrapping.Wrap
+            });
 
             bool hasScreenshot = HasAvailableScreenshot();
             chkIncludeScreenshot = new CheckBox
             {
                 Content = hasScreenshot
-                    ? "Attach last scanned game screenshot (helps diagnose OCR / dialog issues)"
-                    : "Attach last scanned game screenshot (no scan captured yet)",
+                    ? "Include last scanned game screenshot (recommended — very helpful for diagnosing OCR & dialog issues; uncheck to opt out)"
+                    : "Last scanned game screenshot (no scan captured yet)",
                 IsChecked = hasScreenshot,
                 IsEnabled = hasScreenshot,
                 Foreground = hasScreenshot ? textLight : textMuted,
@@ -466,7 +466,55 @@ namespace LotroTtsGui
             Grid.SetColumn(btnOpenIssue, 1);
             statusRow.Children.Add(lblStatus);
             statusRow.Children.Add(btnOpenIssue);
-            statusBanner.Child = statusRow;
+
+            btnCopyLink = new Button
+            {
+                Content = "Copy Link",
+                Background = bgDark,
+                Foreground = textLight,
+                BorderBrush = borderBrush,
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(10, 4),
+                FontSize = 11.5,
+                IsVisible = false,
+                Cursor = new Cursor(StandardCursorType.Hand),
+                Margin = new Thickness(6, 0, 0, 0)
+            };
+            btnCopyLink.Click += async (s, e) =>
+            {
+                if (string.IsNullOrWhiteSpace(SubmittedIssueUrl)) return;
+                try
+                {
+                    if (Clipboard != null)
+                    {
+                        var dtLink = new DataTransfer();
+                        dtLink.Add(DataTransferItem.CreateText(SubmittedIssueUrl));
+                        await Clipboard.SetDataAsync(dtLink);
+                        btnCopyLink.Content = "Copied!";
+                    }
+                }
+                catch { }
+            };
+            statusRow.ColumnDefinitions = new ColumnDefinitions("*,Auto,Auto");
+            Grid.SetColumn(btnCopyLink, 2);
+            statusRow.Children.Add(btnCopyLink);
+
+            txtIssueUrl = new TextBox
+            {
+                IsReadOnly = true,
+                IsVisible = false,
+                Background = bgInput,
+                Foreground = goldAccent,
+                BorderBrush = borderBrush,
+                BorderThickness = new Thickness(1),
+                FontSize = 11.5,
+                Padding = new Thickness(6, 3),
+                Margin = new Thickness(0, 6, 0, 0)
+            };
+            var statusStack = new StackPanel();
+            statusStack.Children.Add(statusRow);
+            statusStack.Children.Add(txtIssueUrl);
+            statusBanner.Child = statusStack;
             Grid.SetRow(statusBanner, 2);
             outerGrid.Children.Add(statusBanner);
 
@@ -581,7 +629,12 @@ namespace LotroTtsGui
         {
             lblStatus.Text = message;
             lblStatus.Foreground = color;
-            btnOpenIssue.IsVisible = showIssueBtn && !string.IsNullOrWhiteSpace(SubmittedIssueUrl);
+            bool showLink = showIssueBtn && !string.IsNullOrWhiteSpace(SubmittedIssueUrl);
+            btnOpenIssue.IsVisible = showLink;
+            btnCopyLink.IsVisible = showLink;
+            btnCopyLink.Content = "Copy Link";
+            txtIssueUrl.IsVisible = showLink;
+            txtIssueUrl.Text = showLink ? SubmittedIssueUrl : "";
             statusBanner.IsVisible = true;
         }
 
@@ -650,8 +703,6 @@ namespace LotroTtsGui
 
         private string GetSanitizedLogExcerpt()
         {
-            if (chkIncludeLog.IsChecked != true)
-                return "";
             if (string.IsNullOrWhiteSpace(hostMeta.RecentLogExcerpt))
                 return "";
 
@@ -855,6 +906,7 @@ namespace LotroTtsGui
                 string actionText = SubmittedDeduplicated
                     ? $"Added your report to existing GitHub Issue #{SubmittedIssueNumber}. Thank you!"
                     : $"Created GitHub Issue #{SubmittedIssueNumber}. Thank you for reporting!";
+                actionText += " Save or bookmark the link below to follow progress and developer replies on GitHub (no account needed to read).";
                 ShowStatus(actionText, greenOk, showIssueBtn: true);
             }
             catch (Exception ex)
