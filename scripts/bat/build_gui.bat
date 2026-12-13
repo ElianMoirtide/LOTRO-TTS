@@ -9,7 +9,7 @@ echo.
 
 where dotnet >nul 2>nul
 if %errorlevel% neq 0 (
-    echo [ERROR] .NET SDK (dotnet) not found in PATH!
+    echo [ERROR] .NET SDK ^(dotnet^) not found in PATH!
     echo Please install .NET SDK 10 or newer: https://dotnet.microsoft.com/download
     pause
     exit /b 1
@@ -31,7 +31,7 @@ dotnet publish src\LotroTtsGui\LotroTtsGui.csproj -c Release -r linux-x64 --self
 
 if %errorlevel% equ 0 (
     copy /y "src\LotroTtsGui\bin\Release\net10.0\linux-x64\publish\LOTRO-TTS" "LOTRO-TTS" >nul
-    echo [OK] Updated LOTRO-TTS (Linux) in root directory.
+    echo [OK] Updated LOTRO-TTS ^(Linux^) in root directory.
 ) else (
     echo [ERROR] Linux build failed!
 )

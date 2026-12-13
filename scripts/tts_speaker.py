@@ -1115,8 +1115,11 @@ class LotroSpeaker:
 
     def _trim_raw_chunk(self, audio_tensor, sample_rate=24000):
         """
-        Trims leading/trailing digital silence above 0.0032 noise floor and strips isolated
-        <=90ms pre-speech onset artifacts followed by >=110ms silence before main speech.
+        Trims leading/trailing silence and breath tails using 10ms RMS-frame energy detection
+        so inter-sentence pauses stay consistent (no 1.5-2s dead-air/inhale tails), while
+        preserving 45ms lead / 110ms trail for natural consonant/vowel decay.
+        Also strips isolated <=350ms pre-speech onset artifacts (e.g. stray syllables/breaths)
+        followed by >=130ms silence before main speech.
         """
         if hasattr(audio_tensor, "detach"):
             wav = audio_tensor.squeeze().detach().cpu().numpy().astype(np.float32)
@@ -1125,51 +1128,69 @@ class LotroSpeaker:
         if wav.size == 0:
             return wav
 
-        active = np.where(np.abs(wav) > 0.0032)[0]
-        if active.size > 0:
-            lead_keep = int(0.06 * sample_rate)
-            trail_keep = int(0.19 * sample_rate)
-            first_act = int(active[0])
-            last_act = int(active[-1])
+        hop = int(0.01 * sample_rate)  # 10ms frames
+        n_frames = wav.size // hop
+        if n_frames < 5:
+            return wav
 
-            # Strip isolated micro-pop at utterance start (e.g. stray reference-boundary consonant before a >110ms pause)
-            hop = int(0.01 * sample_rate)
-            scan_end = min(wav.size, first_act + int(0.85 * sample_rate))
-            if (last_act - first_act) > int(0.40 * sample_rate) and scan_end - first_act >= int(0.22 * sample_rate):
-                sub = wav[first_act:scan_end]
-                n_bins = sub.size // hop
-                if n_bins >= 22:
-                    bin_rms = np.sqrt(np.mean(sub[: n_bins * hop].reshape(n_bins, hop) ** 2, axis=1))
-                    # Look for a quiet valley of >=11 consecutive 10ms bins (110ms) starting within first 90ms
-                    start_gap = None
-                    run = 0
-                    for b_i in range(n_bins):
-                        if bin_rms[b_i] < 0.0025:
-                            if run == 0:
-                                start_gap = b_i
-                            run += 1
-                            if run >= 11 and start_gap is not None and start_gap <= 9:
-                                pre_peak = float(np.max(np.abs(sub[: max(1, start_gap * hop)])))
-                                post_act = np.where(bin_rms[b_i:] >= 0.005)[0]
-                                if pre_peak < 0.25 and post_act.size > 0:
-                                    first_act = first_act + (b_i + int(post_act[0])) * hop
-                                break
-                        else:
-                            run = 0
-                            start_gap = None
+        rms = np.sqrt(np.mean(wav[: n_frames * hop].reshape(n_frames, hop) ** 2, axis=1))
+        speech_frames = np.where(rms > 0.008)[0]
+        if speech_frames.size == 0:
+            active = np.where(np.abs(wav) > 0.003)[0]
+            if active.size == 0:
+                return wav
+            first_act, last_act = int(active[0]), int(active[-1])
+        else:
+            first_f = int(speech_frames[0])
+            last_f = int(speech_frames[-1])
 
-            start_idx = max(0, first_act - lead_keep)
-            end_idx = min(wav.size, last_act + trail_keep)
-            if end_idx > start_idx:
-                wav = wav[start_idx:end_idx]
+            # Strip quiet isolated pre-speech onset artifacts (<=200ms, low peak) followed by >=130ms silence valley
+            # while never stripping real loud opening words like "Nun," / "Ja," / "Ach,"
+            if (last_f - first_f) > 45:
+                scan_limit = min(last_f, first_f + 85)
+                run = 0
+                gap_start = None
+                for f_i in range(first_f, scan_limit):
+                    if rms[f_i] < 0.004:
+                        if run == 0:
+                            gap_start = f_i
+                        run += 1
+                        if run >= 13 and gap_start is not None and (gap_start - first_f) <= 20:
+                            pre_slice = wav[first_f * hop : max(first_f + 1, gap_start) * hop]
+                            pre_peak = float(np.max(np.abs(pre_slice))) if pre_slice.size > 0 else 1.0
+                            post_speech = np.where(rms[f_i : last_f + 1] > 0.008)[0]
+                            if pre_peak < 0.22 and post_speech.size >= 15:
+                                first_f = f_i + int(post_speech[0])
+                            break
+                    else:
+                        run = 0
+                        gap_start = None
+
+            # Expand slightly outward for soft consonant/vowel decay (>0.0035 RMS, max 60ms)
+            exp_lead = first_f
+            while exp_lead > 0 and (first_f - exp_lead) < 6 and rms[exp_lead - 1] > 0.0035:
+                exp_lead -= 1
+            exp_trail = last_f
+            while exp_trail + 1 < n_frames and (exp_trail - last_f) < 6 and rms[exp_trail + 1] > 0.0035:
+                exp_trail += 1
+
+            first_act = exp_lead * hop
+            last_act = min(wav.size, (exp_trail + 1) * hop)
+
+        lead_keep = int(0.045 * sample_rate)
+        trail_keep = int(0.110 * sample_rate)
+        start_idx = max(0, first_act - lead_keep)
+        end_idx = min(wav.size, last_act + trail_keep)
+        if end_idx > start_idx:
+            wav = wav[start_idx:end_idx]
         return wav
 
     @staticmethod
     def _evaluate_chunk_envelope(wav_trimmed: np.ndarray, expected_text: str, sample_rate: int = 24000) -> tuple[bool, float]:
         """
-        Sub-millisecond CPU envelope sanity check (0 extra VRAM, ~0.1ms runtime).
-        Detects empty/collapsed chunks, clipped tails, extreme speaking-rate rush (swallowed
-        openers/words), severe waveform clipping, and unnatural internal silence gaps.
+        Sub-millisecond CPU envelope sanity check (0 extra VRAM, ~0.2ms runtime).
+        Detects empty/collapsed chunks, clipped tails, sustained vowel drones ("hätteeeeee"),
+        extreme speaking-rate rush, severe waveform clipping, and unnatural internal silence gaps.
         Returns (passed, quality_score).
         """
         if wav_trimmed.size < int(0.14 * sample_rate):
@@ -1186,6 +1207,7 @@ class LotroSpeaker:
         clip_frac = float(np.mean(np.abs(wav_trimmed[a : b + 1]) > 0.99))
 
         max_gap_s = 0.0
+        has_vowel_drone = False
         hop = int(0.02 * sample_rate)
         n_frames = wav_trimmed.size // hop
         if n_frames >= 5:
@@ -1200,25 +1222,47 @@ class LotroSpeaker:
                         max_run = cur
                 max_gap_s = max_run * 0.02
 
+            # Detect sustained vowel elongation/drone (e.g. "hätteeeeeee"):
+            # >=640ms of continuous energy with abnormally flat amplitude envelope (low CV)
+            drone_win = 32  # 32 * 20ms = 640ms
+            if n_frames >= drone_win:
+                for i in range(0, n_frames - drone_win + 1, 4):
+                    w = rms_frames[i : i + drone_win]
+                    if float(np.min(w)) > 0.020:
+                        mean_w = float(np.mean(w))
+                        if mean_w > 0.030 and (float(np.std(w)) / mean_w) < 0.17:
+                            has_vowel_drone = True
+                            break
+
         body_inner = (expected_text or "").strip()[:-1]
         has_pause_punct = ("..." in expected_text) or ("…" in expected_text) or ("?" in body_inner) or ("!" in body_inner)
-        max_allowed_gap = 1.15 if has_pause_punct else 0.90
+        max_allowed_gap = 1.45 if has_pause_punct else 1.25
         tlen = len((expected_text or "").strip())
         cps = float(tlen) / active_dur
 
-        ok = (tail_rms <= 0.048) and (clip_frac <= 0.03) and (max_gap_s <= max_allowed_gap)
-        if tlen >= 24 and not (3.5 <= cps <= 24.5):
+        ok = (
+            (not has_vowel_drone)
+            and (tail_rms <= 0.048)
+            and (clip_frac <= 0.035)
+            and (max_gap_s <= max_allowed_gap)
+        )
+        if tlen >= 24 and not (3.0 <= cps <= 25.0):
             ok = False
 
-        score = -tail_rms * 40.0 - clip_frac * 50.0 - max(0.0, max_gap_s - 0.6) * 5.0
+        score = (
+            -tail_rms * 40.0
+            - clip_frac * 50.0
+            - max(0.0, max_gap_s - 0.9) * 5.0
+            - (25.0 if has_vowel_drone else 0.0)
+        )
         if tlen >= 24:
             score -= max(0.0, cps - 19.0) * 0.8 + max(0.0, 7.0 - cps) * 0.8
         return ok, score
 
-    def _clean_generated_chunk(self, audio_tensor, sample_rate=24000, pretrimmed=False):
+    def _clean_generated_chunk(self, audio_tensor, sample_rate=24000, pretrimmed=False, pause_s: float = 0.26):
         """
-        Gentle audio post-processor preserving natural word endings with 60ms lead / 190ms trail,
-        15ms cosine fade-in/out, and 80ms inter-sentence pause.
+        Gentle audio post-processor preserving natural word endings with 45ms lead / 110ms trail,
+        15ms cosine fade-in/out, and a deterministic inter-chunk pause (pause_s).
         """
         wav = np.asarray(audio_tensor, dtype=np.float32) if pretrimmed else self._trim_raw_chunk(audio_tensor, sample_rate)
         if wav.size == 0:
@@ -1230,7 +1274,7 @@ class LotroSpeaker:
             wav[:fade_len] *= np.linspace(0.0, 1.0, fade_len, dtype=np.float32)
             wav[-fade_len:] *= np.linspace(1.0, 0.0, fade_len, dtype=np.float32)
 
-        pad = np.zeros(int(0.08 * sample_rate), dtype=np.float32)
+        pad = np.zeros(max(0, int(pause_s * sample_rate)), dtype=np.float32)
         return np.concatenate([wav, pad])
 
     def _get_diffusion_step_counts(self) -> tuple[int, int]:
@@ -1242,27 +1286,36 @@ class LotroSpeaker:
     @torch.inference_mode()
     def _synthesize_chunk(self, text_chunk, voice_id, ref_lang, ref_audio, ref_text, lang, category, num_step=20):
         """
-        Synthesizes a single sentence/chunk using OmniVoice natural speed prediction + t_shift=0.20
-        + guidance_scale=2.2, guarded by a sub-ms CPU acoustic envelope check with 1 fast fallback retry.
+        Synthesizes a single sentence/chunk using OmniVoice natural speed prediction with
+        balanced diffusion defaults (t_shift=0.10, guidance_scale=2.0), guarded by a sub-ms
+        CPU acoustic envelope & vowel-drone check with 1 fast fallback retry.
         """
-        prompt, _ = self._get_voice_prompt_and_duration(voice_id, ref_lang, ref_audio, ref_text)
-        base_speed = 0.85 if category in ("ent", "dead") else 0.90
-        eff_speed = max(0.5, min(2.0, base_speed * self._get_speed_factor()))
+        prompt, ref_dur = self._get_voice_prompt_and_duration(voice_id, ref_lang, ref_audio, ref_text)
+        # Calibrate speed against the reference clip's speaking rate so slow/halting references
+        # (e.g. dramatic lines with internal pauses) are not slowed down further into choppy pacing,
+        # while fast references are gently calmed to natural storytelling cadence.
+        target_rate = 11.8 if category in ("ent", "dead") else 12.8
+        ref_chars = max(len((ref_text or "").strip()), 1)
+        ref_rate = ref_chars / max(float(ref_dur or 3.0), 0.8)
+        base_speed = max(0.82, min(1.18, target_rate / max(ref_rate, 6.0)))
+        eff_speed = max(0.60, min(1.85, base_speed * self._get_speed_factor()))
 
         best_trimmed = None
         best_score = -1e9
-        for attempt, cur_steps in enumerate((num_step, max(num_step + 4, 24))):
+        for attempt, cur_steps in enumerate((num_step, num_step + 4)):
             if attempt > 0 and self._active_stop_event.is_set():
                 break
+            # Slightly nudge speed on retry so duration prediction breaks out of stuck vowel drones
+            attempt_speed = eff_speed if attempt == 0 else min(1.85, eff_speed * 1.04)
             res = self.model.generate(
                 text=text_chunk,
                 voice_clone_prompt=prompt,
                 language=lang,
                 duration=None,
-                speed=eff_speed,
+                speed=attempt_speed,
                 num_step=cur_steps,
-                t_shift=0.20,
-                guidance_scale=2.2,
+                t_shift=0.10,
+                guidance_scale=2.0,
                 fade_duration=0.0,
                 pad_duration=0.0,
                 postprocess_output=False,
@@ -1275,16 +1328,19 @@ class LotroSpeaker:
             if ok:
                 break
 
-        return self._clean_generated_chunk(best_trimmed, sample_rate=24000, pretrimmed=True)
+        # Deterministic inter-chunk pause: 260ms after complete sentences, 40ms after mid-sentence clause splits
+        stripped_end = (text_chunk or "").strip().rstrip("\"'»”’)")
+        pause_s = 0.26 if stripped_end.endswith((".", "!", "?", "…")) else 0.04
+        return self._clean_generated_chunk(best_trimmed, sample_rate=24000, pretrimmed=True, pause_s=pause_s)
 
-    def _split_dialogue_chunks(self, text: str, lang: str = "de", max_chars: int = 155) -> list[str]:
+    def _split_dialogue_chunks(self, text: str, lang: str = "de", max_chars: int = 220) -> list[str]:
         """
         Paragraph- and sentence-aware dialogue chunker:
         1. Preserves paragraph breaks so distinct thoughts never slur together.
         2. Never splits inside sentences on commas <= max_chars or ellipses ('...', '…').
         3. Protects honorifics & abbreviations across DE, EN, FR, ES, IT, NL.
-        4. Merges only tiny micro-utterances (<= 14 chars, e.g. "Durell?", "Ja.") with adjacent sentences.
-        5. Breaks ultra-long sentences (> max_chars) at clause delimiters so time-to-first-sound stays low.
+        4. Merges short fragments (< 18 chars or < 4 words, e.g. "Durell?", "Ja.", "Come closer.") with adjacent sentences.
+        5. Breaks ultra-long sentences (> max_chars, commas > 260) at clause delimiters for natural phrasing.
         """
         text = (text or "").strip()
         if not text:
@@ -1325,14 +1381,14 @@ class LotroSpeaker:
                     expanded.append(sent)
                     continue
                 clauses = re.split(r'(?<=[;—–])\s+', sent)
-                if len(clauses) == 1 and len(sent) > 200:
+                if len(clauses) == 1 and len(sent) > 260:
                     clauses = re.split(r'(?<=,)\s+', sent)
                 buf = ""
                 for cl in clauses:
                     cl = cl.strip()
                     if not cl:
                         continue
-                    if buf and len(buf) >= 65 and (len(buf) + 1 + len(cl)) > (max_chars + 10):
+                    if buf and len(buf) >= 90 and (len(buf) + 1 + len(cl)) > (max_chars + 15):
                         expanded.append(buf)
                         buf = cl
                     else:
@@ -1347,10 +1403,11 @@ class LotroSpeaker:
                 if not s:
                     i += 1
                     continue
-                if len(s) <= 14 and (i + 1) < len(expanded) and (len(s) + 1 + len(expanded[i + 1])) <= (max_chars + 25):
+                is_short = len(s) < 18 or len(s.split()) < 4
+                if is_short and (i + 1) < len(expanded) and (len(s) + 1 + len(expanded[i + 1])) <= (max_chars + 30):
                     merged.append(f"{s} {expanded[i + 1].strip()}")
                     i += 2
-                elif merged and len(s) <= 14 and (len(merged[-1]) + 1 + len(s)) <= (max_chars + 25):
+                elif merged and is_short and (len(merged[-1]) + 1 + len(s)) <= (max_chars + 30):
                     merged[-1] = f"{merged[-1]} {s}"
                     i += 1
                 else:

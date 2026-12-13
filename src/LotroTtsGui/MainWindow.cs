@@ -23,7 +23,7 @@ namespace LotroTtsGui
 {
     public class MainWindow : Window
     {
-        public const string AppVersion = "v2.0-rc6";
+        public const string AppVersion = "v2.0-rc7";
 
         private readonly string baseDir;
         private string pythonExe;
@@ -1374,6 +1374,52 @@ namespace LotroTtsGui
             catch { }
         }
 
+        private bool EnsureEmbeddedPythonSiteEnabled(string pyWinDir)
+        {
+            try
+            {
+                string[] pthFiles = Directory.GetFiles(pyWinDir, "*._pth");
+                if (pthFiles.Length == 0)
+                    return true;
+
+                foreach (string pthFile in pthFiles)
+                {
+                    string[] lines = File.ReadAllLines(pthFile);
+                    bool hasActiveSite = false;
+                    bool modified = false;
+
+                    for (int i = 0; i < lines.Length; i++)
+                    {
+                        string trimmed = lines[i].Trim();
+                        if (trimmed == "import site")
+                        {
+                            hasActiveSite = true;
+                        }
+                        else if (trimmed == "#import site")
+                        {
+                            lines[i] = "import site";
+                            hasActiveSite = true;
+                            modified = true;
+                        }
+                    }
+
+                    if (modified)
+                    {
+                        File.WriteAllText(pthFile, string.Join(Environment.NewLine, lines) + Environment.NewLine, new UTF8Encoding(false));
+                    }
+
+                    if (!hasActiveSite)
+                        return false;
+                }
+
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         private bool IsAiEnvironmentReady()
         {
             string incompleteMarker = Path.Combine(baseDir, "python", ".setup_incomplete");
@@ -1382,10 +1428,14 @@ namespace LotroTtsGui
 
             if (OperatingSystem.IsWindows())
             {
-                string sitePackages = Path.Combine(baseDir, "python", "win64", "Lib", "site-packages");
-                return File.Exists(pythonExe)
+                string pyWinDir = Path.Combine(baseDir, "python", "win64");
+                string sitePackages = Path.Combine(pyWinDir, "Lib", "site-packages");
+                bool packagesPresent = File.Exists(pythonExe)
                     && Directory.Exists(Path.Combine(sitePackages, "torch"))
-                    && Directory.Exists(Path.Combine(sitePackages, "omnivoice"));
+                    && Directory.Exists(Path.Combine(sitePackages, "omnivoice"))
+                    && Directory.Exists(Path.Combine(sitePackages, "numpy"))
+                    && (File.Exists(Path.Combine(sitePackages, "soundfile.py")) || Directory.Exists(Path.Combine(sitePackages, "soundfile")));
+                return packagesPresent && EnsureEmbeddedPythonSiteEnabled(pyWinDir);
             }
             else
             {
@@ -1396,7 +1446,10 @@ namespace LotroTtsGui
                 foreach (var d in Directory.GetDirectories(libDir, "python3*"))
                 {
                     string sp = Path.Combine(d, "site-packages");
-                    if (Directory.Exists(Path.Combine(sp, "torch")) && Directory.Exists(Path.Combine(sp, "omnivoice")))
+                    if (Directory.Exists(Path.Combine(sp, "torch"))
+                        && Directory.Exists(Path.Combine(sp, "omnivoice"))
+                        && Directory.Exists(Path.Combine(sp, "numpy"))
+                        && (File.Exists(Path.Combine(sp, "soundfile.py")) || Directory.Exists(Path.Combine(sp, "soundfile"))))
                         return true;
                 }
                 return false;
@@ -2452,17 +2505,22 @@ namespace LotroTtsGui
                 psi.EnvironmentVariables["HF_HUB_VERBOSITY"] = "error";
                 psi.EnvironmentVariables["HF_HUB_DISABLE_SYMLINKS_WARNING"] = "1";
 
+                string? missingModuleLine = null;
                 activeProcess = new Process { StartInfo = psi, EnableRaisingEvents = true };
                 activeProcess.OutputDataReceived += (s, ev) =>
                 {
                     if (ev.Data == null) return;
                     if (HandleServiceControlLine(ev.Data)) return;
+                    if (missingModuleLine == null && ev.Data.Contains("ModuleNotFoundError:", StringComparison.Ordinal))
+                        missingModuleLine = ev.Data.Trim();
                     AppendLog(ev.Data);
                 };
                 activeProcess.ErrorDataReceived += (s, ev) =>
                 {
                     if (ev.Data == null) return;
                     if (HandleServiceControlLine(ev.Data)) return;
+                    if (missingModuleLine == null && ev.Data.Contains("ModuleNotFoundError:", StringComparison.Ordinal))
+                        missingModuleLine = ev.Data.Trim();
                     AppendLog(ev.Data);
                 };
                 activeProcess.Exited += (s, ev) =>
@@ -2470,13 +2528,31 @@ namespace LotroTtsGui
                     serviceVolumeWatcherCts?.Cancel();
                     serviceVolumeWatcherCts = null;
                     RestoreAudioDuckImmediate();
-                    Dispatcher.UIThread.Post(() =>
+                    string? detectedMissing = missingModuleLine;
+                    Dispatcher.UIThread.Post(async () =>
                     {
                         isServiceRunning = false;
                         btnStartStop.Content = "START LOTRO-TTS";
                         btnStartStop.Background = greenOk;
                         SetButtonsEnabled(true);
                         AppendLog("[Service Stopped]", amberWarn);
+
+                        if (!string.IsNullOrEmpty(detectedMissing))
+                        {
+                            AppendLog("[HINT] Missing Python package detected! Please click 'Setup TTS (GPU/CPU)' to repair your environment (even if the status card shows 'Ready').", amberWarn);
+                            RefreshSystemStatus(checkDbAsync: false);
+                            try
+                            {
+                                var dlg = new MessageDialog(
+                                    "LOTRO-TTS — Setup Repair Required",
+                                    "Missing Python Dependency",
+                                    $"The TTS service stopped because a required Python package could not be loaded:\n\n{detectedMissing}\n\nPlease click 'Setup TTS (GPU/CPU)' to re-run the setup and repair your Python environment — even if the TTS Environment status currently shows 'Ready'.",
+                                    MessageDialogType.Warning
+                                );
+                                await dlg.ShowDialog(this);
+                            }
+                            catch { }
+                        }
                     });
                 };
 
