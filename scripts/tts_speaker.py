@@ -536,6 +536,7 @@ class LotroSpeaker:
         narrator_voice: str = "man_male_1",
         volume: int = 80,
         speed: int = 100,
+        paragraph_pause_ms: int = 550,
         active_lang: str | None = None,
         low_vram: bool | None = None,
         emit_duck_events: bool = False,
@@ -554,6 +555,7 @@ class LotroSpeaker:
         self.narrator_voice = str(narrator_voice).strip() if narrator_voice else "man_male_1"
         self.volume = max(0, min(100, int(volume)))
         self.speed = max(50, min(200, int(speed)))
+        self.paragraph_pause_ms = max(0, min(3000, int(paragraph_pause_ms)))
         self.active_lang = active_lang.lower().strip() if active_lang else None
         self._cached_vol_scale = max(0.0, min(1.0, float(self.volume) / 100.0))
         self._cached_speed_factor = max(0.5, min(2.0, float(self.speed) / 100.0))
@@ -1284,7 +1286,7 @@ class LotroSpeaker:
         return 20, 26
 
     @torch.inference_mode()
-    def _synthesize_chunk(self, text_chunk, voice_id, ref_lang, ref_audio, ref_text, lang, category, num_step=20):
+    def _synthesize_chunk(self, text_chunk, voice_id, ref_lang, ref_audio, ref_text, lang, category, num_step=20, is_paragraph_end: bool = False):
         """
         Synthesizes a single sentence/chunk using OmniVoice natural speed prediction with
         balanced diffusion defaults (t_shift=0.10, guidance_scale=2.0), guarded by a sub-ms
@@ -1328,15 +1330,23 @@ class LotroSpeaker:
             if ok:
                 break
 
-        # Deterministic inter-chunk pause: 260ms after complete sentences, 40ms after mid-sentence clause splits
-        stripped_end = (text_chunk or "").strip().rstrip("\"'»”’)")
-        pause_s = 0.26 if stripped_end.endswith((".", "!", "?", "…")) else 0.04
+        # Deterministic inter-chunk pause: configurable paragraph pause after paragraph breaks,
+        # 260ms after complete sentences, 40ms after mid-sentence clause splits
+        if is_paragraph_end:
+            pause_s = self._get_paragraph_pause_sec()
+        else:
+            stripped_end = (text_chunk or "").strip().rstrip("\"'»”’)")
+            pause_s = 0.26 if stripped_end.endswith((".", "!", "?", "…")) else 0.04
         return self._clean_generated_chunk(best_trimmed, sample_rate=24000, pretrimmed=True, pause_s=pause_s)
 
     def _split_dialogue_chunks(self, text: str, lang: str = "de", max_chars: int = 220) -> list[str]:
+        """Returns sentence/clause chunks without paragraph-break flags (backwards-compatible wrapper)."""
+        return [chunk for chunk, _ in self._split_dialogue_chunks_with_breaks(text, lang=lang, max_chars=max_chars)]
+
+    def _split_dialogue_chunks_with_breaks(self, text: str, lang: str = "de", max_chars: int = 220) -> list[tuple[str, bool]]:
         """
-        Paragraph- and sentence-aware dialogue chunker:
-        1. Preserves paragraph breaks so distinct thoughts never slur together.
+        Paragraph- and sentence-aware dialogue chunker returning (chunk_text, is_paragraph_end) tuples:
+        1. Preserves paragraph breaks so distinct thoughts get a natural paragraph pause.
         2. Never splits inside sentences on commas <= max_chars or ellipses ('...', '…').
         3. Protects honorifics & abbreviations across DE, EN, FR, ES, IT, NL.
         4. Merges short fragments (< 18 chars or < 4 words, e.g. "Durell?", "Ja.", "Come closer.") with adjacent sentences.
@@ -1354,8 +1364,9 @@ class LotroSpeaker:
             "Sr.", "Sra.", "bijv.", "d.w.z.", "t.a.v."
         ]
 
-        final_chunks = []
-        for para in [p.strip() for p in re.split(r"\n\s*\n+", text) if p.strip()]:
+        paragraphs = [p.strip() for p in re.split(r"\n\s*\n+", text) if p.strip()]
+        final_chunks: list[tuple[str, bool]] = []
+        for p_idx, para in enumerate(paragraphs):
             protected = para.replace("...", "___ELLIPSIS___").replace("…", "___ELLIPSIS___")
             for ab in abbrs:
                 protected = protected.replace(ab, ab.replace(".", "___DOT___"))
@@ -1414,7 +1425,10 @@ class LotroSpeaker:
                     merged.append(s)
                     i += 1
 
-            final_chunks.extend(merged)
+            has_next_para = p_idx < (len(paragraphs) - 1)
+            for m_idx, chunk in enumerate(merged):
+                is_para_end = has_next_para and (m_idx == len(merged) - 1)
+                final_chunks.append((chunk, is_para_end))
 
         return final_chunks
 
@@ -1676,15 +1690,16 @@ class LotroSpeaker:
                 else:
                     mix_tag = ""
 
-                # Refresh live config before hashing so speed slider changes immediately affect cache key
+                # Refresh live config before hashing so speed/pause changes immediately affect cache key
                 self._get_speed_factor()
                 speed_tag = f"_spd{self.speed}" if self.speed != 100 else ""
+                para_tag = f"_pp{self.paragraph_pause_ms}" if self.paragraph_pause_ms != 550 else ""
 
                 # Include reference audio mtime & transcription hash so modified voices automatically invalidate cache
                 ref_mtime = int(ref_audio.stat().st_mtime) if ref_audio.exists() else 0
                 ref_text_hash = hashlib.md5((ref_text or "").encode("utf-8")).hexdigest()[:8]
                 text_hash = hashlib.md5(
-                    f"{SPEAKER_ENGINE_VERSION}_{voice_id}_{ref_audio.name}_{ref_mtime}_{ref_text_hash}_{lang}{speed_tag}{mix_tag}_{text}".encode("utf-8")
+                    f"{SPEAKER_ENGINE_VERSION}_{voice_id}_{ref_audio.name}_{ref_mtime}_{ref_text_hash}_{lang}{speed_tag}{para_tag}{mix_tag}_{text}".encode("utf-8")
                 ).hexdigest()
                 cached_wav = Path(output_path) if output_path else (cache_dir / f"{text_hash}.wav")
 
@@ -1709,21 +1724,24 @@ class LotroSpeaker:
                     n_voice_id, n_ref_audio, n_ref_text, n_ref_lang = n_voice
                     npc_tuple = (voice_id, ref_lang, ref_audio, ref_text, category)
                     narr_tuple = (n_voice_id, n_ref_lang, n_ref_audio, n_ref_text, narr_category)
-                    mix_sentences, mix_voices = [], []
+                    mix_sentences, mix_voices, mix_para_ends = [], [], []
                     for seg_text, is_narr in segments:
-                        for sent in self._split_dialogue_chunks(seg_text, lang=lang):
+                        for sent, is_para_end in self._split_dialogue_chunks_with_breaks(seg_text, lang=lang):
                             mix_sentences.append(sent)
                             mix_voices.append(narr_tuple if is_narr else npc_tuple)
+                            mix_para_ends.append(is_para_end)
                     if mix_sentences:
                         n_narr = sum(1 for _, nr in segments if nr)
                         print(f"  Mixed narration: {len(segments) - n_narr} speech + {n_narr} narrator segment(s) (narrator voice: {n_voice_id})")
                         self._stream_speech(
                             mix_sentences, voice_id, ref_lang, ref_audio, ref_text, lang, category, cached_wav,
-                            wait=wait, chunk_voices=mix_voices,
+                            wait=wait, chunk_voices=mix_voices, chunk_paragraph_ends=mix_para_ends,
                         )
                         return cached_wav
 
-                sentences = self._split_dialogue_chunks(text, lang=lang)
+                chunks_with_breaks = self._split_dialogue_chunks_with_breaks(text, lang=lang)
+                sentences = [c for c, _ in chunks_with_breaks]
+                para_ends = [p for _, p in chunks_with_breaks]
 
                 # If short text (1 sentence and < 140 chars), generate directly and play from RAM immediately
                 first_steps, _ = self._get_diffusion_step_counts()
@@ -1749,7 +1767,10 @@ class LotroSpeaker:
                     return cached_wav
 
                 # For multi-sentence texts, generate and stream sentence by sentence
-                self._stream_speech(sentences, voice_id, ref_lang, ref_audio, ref_text, lang, category, cached_wav, wait=wait)
+                self._stream_speech(
+                    sentences, voice_id, ref_lang, ref_audio, ref_text, lang, category, cached_wav,
+                    wait=wait, chunk_paragraph_ends=para_ends,
+                )
                 return cached_wav
             finally:
                 self._is_speaking_event.clear()
@@ -1761,7 +1782,7 @@ class LotroSpeaker:
                     except Exception:
                         pass
 
-    def _stream_speech(self, sentences, voice_id, ref_lang, ref_audio, ref_text, lang, category, final_cached_wav, wait: bool = False, chunk_voices=None):
+    def _stream_speech(self, sentences, voice_id, ref_lang, ref_audio, ref_text, lang, category, final_cached_wav, wait: bool = False, chunk_voices=None, chunk_paragraph_ends=None):
         """Generates and plays sentences sequentially with zero wait-time between chunks and instant cancellation support.
         Optional chunk_voices: per-sentence (voice_id, ref_lang, ref_audio, ref_text, category) tuples for mixed narration."""
         import queue
@@ -1886,8 +1907,10 @@ class LotroSpeaker:
                     c_voice_id, c_ref_lang, c_ref_audio, c_ref_text, c_category = chunk_voices[i]
                 else:
                     c_voice_id, c_ref_lang, c_ref_audio, c_ref_text, c_category = voice_id, ref_lang, ref_audio, ref_text, category
+                is_para_end = bool(chunk_paragraph_ends[i]) if (chunk_paragraph_ends and i < len(chunk_paragraph_ends)) else False
                 chunk = self._synthesize_chunk(
-                    sent, c_voice_id, c_ref_lang, c_ref_audio, c_ref_text, lang, c_category, num_step=step_count
+                    sent, c_voice_id, c_ref_lang, c_ref_audio, c_ref_text, lang, c_category,
+                    num_step=step_count, is_paragraph_end=is_para_end,
                 )
                 # Short natural pause whenever the speaker switches between NPC and narrator
                 if chunk_voices and i > 0 and chunk_voices[i][0] != chunk_voices[i - 1][0] and chunk is not None:
@@ -1937,6 +1960,9 @@ class LotroSpeaker:
                     spd = cfg.get("speech_speed", self.speed)
                     self.speed = max(50, min(200, int(spd)))
                     self._cached_speed_factor = max(0.5, min(2.0, float(self.speed) / 100.0))
+                if "paragraph_pause_ms" in cfg:
+                    pp = cfg.get("paragraph_pause_ms", self.paragraph_pause_ms)
+                    self.paragraph_pause_ms = max(0, min(3000, int(pp)))
             return self._cached_vol_scale
         except Exception:
             return self._cached_vol_scale
@@ -1945,6 +1971,11 @@ class LotroSpeaker:
         """Returns the cached normalized speech speed multiplier (1.0 = 100%)."""
         self._get_volume_scale()
         return self._cached_speed_factor
+
+    def _get_paragraph_pause_sec(self) -> float:
+        """Returns the configured paragraph pause duration in seconds (default: 0.55s)."""
+        self._get_volume_scale()
+        return max(0.0, min(3.0, float(self.paragraph_pause_ms) / 1000.0))
 
     def _wait_interruptible(self, duration_sec: float, on_cancel=None, step_sec: float = 0.025):
         """Sleeps up to duration_sec while checking _active_stop_event for immediate cancellation."""
@@ -2079,13 +2110,14 @@ if __name__ == "__main__":
     parser.add_argument("--output", type=str, default=None, help="Output wav file path")
     parser.add_argument("--volume", type=int, default=80, help="Volume percentage (0-100)")
     parser.add_argument("--speed", type=int, default=100, help="Speech speed percentage (75-135, default: 100)")
+    parser.add_argument("--paragraph-pause-ms", type=int, default=550, help="Pause between paragraphs in milliseconds (0-3000, default: 550)")
     parser.add_argument("--device", type=str, choices=["auto", "cuda", "low-gpu", "low_vram", "cpu"], default=None, help="Compute mode (default: auto-detect)")
     parser.add_argument("--emit-voice-meta", action="store_true", help="Emit [VOICE_META] JSON line for GUI report integration")
 
     args = parser.parse_args()
     # One-shot run: no background voice pre-caching, and wait for playback to finish before exiting
     speaker = LotroSpeaker(
-        device=args.device, volume=args.volume, speed=args.speed, active_lang=args.lang,
-        background_precache=False, emit_voice_meta=args.emit_voice_meta,
+        device=args.device, volume=args.volume, speed=args.speed, paragraph_pause_ms=args.paragraph_pause_ms,
+        active_lang=args.lang, background_precache=False, emit_voice_meta=args.emit_voice_meta,
     )
     speaker.speak(args.text, npc_name_or_category=args.npc, lang=args.lang, output_path=args.output, wait=True)

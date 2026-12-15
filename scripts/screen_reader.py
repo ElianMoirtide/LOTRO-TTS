@@ -666,7 +666,9 @@ class LotroScreenReader:
         }
 
         h, w = img.shape[:2]
-        boxes = self._detect_and_recognize(img, max_det_width=1920, filter_cpu_hud=require_anchors)
+        # Keep 4K / ultrawide title bars and small dialog buttons legible during text detection
+        det_max_w = 2560 if w >= 3000 else 1920
+        boxes = self._detect_and_recognize(img, max_det_width=det_max_w, filter_cpu_hud=require_anchors)
         if not boxes:
             return empty_res
 
@@ -842,15 +844,19 @@ class LotroScreenReader:
 
             is_inst_prefix = bool(re.search(r"^(INSTANZ|INSTANCE)\b", b["text"], re.IGNORECASE))
 
-            # Check coherent left-aligned paragraph structure (3+ lines aligned on left margin)
+            # Check coherent left-aligned paragraph structure (4+ lines aligned on left margin)
             has_aligned_paragraph = False
             if len(body_lines) >= 4:
                 x_mins = sorted(ln["x_min"] for ln in body_lines[:6])
                 if (x_mins[-1] - x_mins[0]) <= 35:
                     has_aligned_paragraph = True
 
-            # On full-screen scans, strictly require at least one genuine LOTRO Dialog UI control/header anchor
-            has_dialog_anchor = bool(local_levels or local_objs or local_btns or is_inst_prefix)
+            body_char_count = sum(len((ln["text"] or "").strip()) for ln in body_lines)
+            has_strong_prose_block = has_aligned_paragraph and len(body_lines) >= 5 and body_char_count >= 160
+
+            # On full-screen scans, require a LOTRO Dialog UI anchor, a DB-matched quest title,
+            # or a clear multi-line left-aligned dialogue prose block (e.g. dark/skirmish dialogs with empty right pane)
+            has_dialog_anchor = bool(local_levels or local_objs or local_btns or is_inst_prefix or q_id or has_strong_prose_block)
             if require_anchors and not has_dialog_anchor:
                 continue
 
@@ -892,8 +898,8 @@ class LotroScreenReader:
             if q_id:
                 score += 160.0
 
-            # Never select a window candidate that yields zero readable text (neither DB match nor body lines)
-            if not q_id and not body_lines:
+            # Never select a window candidate that yields zero or tiny garbage text (e.g. 2-char HUD artifact)
+            if not q_id and (not body_lines or body_char_count < 12):
                 continue
 
             # In single-pass fast-path crop mode, require a real dialog anchor or DB quest match
@@ -917,18 +923,38 @@ class LotroScreenReader:
         is_instance = bool(re.search(r"^(INSTANZ|INSTANCE)\b", final_title, re.IGNORECASE))
         window_type = "instance" if is_instance else "quest"
 
-        # Sort and clean left-column OCR dialogue lines
+        # Sort and clean left-column OCR dialogue lines, preserving real paragraph breaks (\n\n)
+        # while joining wrapped continuation lines within the same paragraph using spaces.
         body_lines.sort(key=lambda ln: ln["y_min"])
-        cleaned_dialog_lines = []
+        line_heights = sorted(max(1.0, float(ln["h"])) for ln in body_lines)
+        median_h = line_heights[len(line_heights) // 2] if line_heights else 20.0
+
+        paragraphs: List[str] = []
+        current_para_parts: List[str] = []
+        prev_ln = None
         for ln in body_lines:
-            t = ln["text"]
+            t = ln["text"].strip()
+            if not t:
+                continue
             if lang.lower() == "de":
                 t = re.sub(r"^['\"]?[TtIil][ce]h\b", "'Ich", t)
                 t = re.sub(r"\bStraBe\b", "Straße", t)
                 t = re.sub(r"\bZahesten\b", "Zähesten", t)
-            cleaned_dialog_lines.append(t)
 
-        dialog_text = "\n\n".join(cleaned_dialog_lines)
+            if prev_ln is not None:
+                v_gap = float(ln["y_min"]) - float(prev_ln["y_max"])
+                # A blank line between paragraphs has a vertical gap close to or larger than a full line height
+                if v_gap >= median_h * 0.85:
+                    if current_para_parts:
+                        paragraphs.append(" ".join(current_para_parts))
+                        current_para_parts = []
+            current_para_parts.append(t)
+            prev_ln = ln
+
+        if current_para_parts:
+            paragraphs.append(" ".join(current_para_parts))
+
+        dialog_text = "\n\n".join(paragraphs)
         db_text = None
         q_npc_id = None
         q_text_id = None
@@ -1260,7 +1286,7 @@ class LotroScreenReader:
         # otherwise falls back cleanly to reading the full OCR text.
         if not candidate_matches and dialog_text and len(dialog_text.strip()) >= 20:
             try:
-                opening_tokens = re.findall(r"[A-Za-zÀ-ÖØ-öø-ÿ0-9'-]+", dialog_text)[:12]
+                opening_tokens = re.findall(r"[A-Za-zÀ-ÖØ-öø-ÿ0-9'-]+", dialog_text)[:20]
                 phrases: List[Tuple[str, str]] = []
                 if len(opening_tokens) >= 6:
                     phrases.append(("%".join(opening_tokens[:6]), normalize_text_for_matching("".join(opening_tokens[:6]))))
@@ -1268,6 +1294,11 @@ class LotroScreenReader:
                     phrases.append(("%".join(opening_tokens[:5]), normalize_text_for_matching("".join(opening_tokens[:5]))))
                 if len(opening_tokens) >= 8:
                     phrases.append(("%".join(opening_tokens[2:8]), normalize_text_for_matching("".join(opening_tokens[2:8]))))
+                # Additional later windows so an OCR typo/umlaut glitch in the first 1-4 words never breaks DB matching
+                if len(opening_tokens) >= 10:
+                    phrases.append(("%".join(opening_tokens[4:10]), normalize_text_for_matching("".join(opening_tokens[4:10]))))
+                if len(opening_tokens) >= 15:
+                    phrases.append(("%".join(opening_tokens[9:15]), normalize_text_for_matching("".join(opening_tokens[9:15]))))
 
                 if phrases:
                     conn = self._get_db_conn()
@@ -1306,7 +1337,7 @@ class LotroScreenReader:
                             norm_db_head = norm_db_full[:100]
                             if not norm_ocr_head or not norm_db_head:
                                 continue
-                            has_exact_opening = any(p_norm and p_norm in norm_db_full[: len(p_norm) + 40] for _, p_norm in phrases)
+                            has_exact_opening = any(p_norm and p_norm in norm_db_full[: max(220, len(p_norm) + 120)] for _, p_norm in phrases)
                             sim = SequenceMatcher(None, norm_ocr_head, norm_db_head).ratio()
                             if (has_exact_opening or sim >= 0.78) and sim > best_sim:
                                 best_sim = sim

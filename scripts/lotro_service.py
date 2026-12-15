@@ -381,6 +381,7 @@ class LotroPipelineService:
         narrator_voice: str = "man_male_1",
         volume: int = 80,
         speed: int = 100,
+        paragraph_pause_ms: int = 550,
         queue_mode: bool = False,
         replay_hotkey: str = "scroll_lock",
         skip_hotkey: str = "end",
@@ -400,6 +401,7 @@ class LotroPipelineService:
         self.narrator_voice = str(narrator_voice).strip() if narrator_voice else "man_male_1"
         self.volume = max(0, min(100, int(volume)))
         self.speed = max(50, min(200, int(speed)))
+        self.paragraph_pause_ms = max(0, min(3000, int(paragraph_pause_ms)))
         self.queue_mode = bool(queue_mode)
         self.replay_hotkey = (replay_hotkey or "").lower().strip()
         self.skip_hotkey = (skip_hotkey or "").lower().strip()
@@ -440,6 +442,7 @@ class LotroPipelineService:
             narrator_voice=self.narrator_voice,
             volume=self.volume,
             speed=self.speed,
+            paragraph_pause_ms=self.paragraph_pause_ms,
             active_lang=self.tts_lang,
             low_vram=low_vram,
             emit_duck_events=self.emit_duck_events,
@@ -1901,6 +1904,12 @@ def main():
         help="TTS speech speed percentage (75-135, default: 100)",
     )
     parser.add_argument(
+        "--paragraph-pause-ms",
+        type=int,
+        default=None,
+        help="Pause between dialogue paragraphs in milliseconds (0-3000, default: 550)",
+    )
+    parser.add_argument(
         "--queue-mode",
         action="store_true",
         help="Queue triggered dialogues sequentially instead of interrupting current playback",
@@ -1939,6 +1948,7 @@ def main():
     configured_narrator_voice = "man_male_1"
     configured_volume = 80
     configured_speed = 100
+    configured_paragraph_pause_ms = 550
     if config_file.exists():
         try:
             cfg = json.loads(config_file.read_text(encoding="utf-8"))
@@ -1958,6 +1968,8 @@ def main():
                 configured_volume = int(cfg["volume"])
             if "speech_speed" in cfg:
                 configured_speed = int(cfg["speech_speed"])
+            if "paragraph_pause_ms" in cfg:
+                configured_paragraph_pause_ms = max(0, min(3000, int(cfg["paragraph_pause_ms"])))
         except Exception:
             pass
 
@@ -1969,6 +1981,11 @@ def main():
     narrator_voice = args.narrator_voice or configured_narrator_voice
     volume = args.volume if args.volume is not None else configured_volume
     speed = args.speed if args.speed is not None else configured_speed
+    paragraph_pause_ms = (
+        max(0, min(3000, int(args.paragraph_pause_ms)))
+        if args.paragraph_pause_ms is not None
+        else configured_paragraph_pause_ms
+    )
 
     if args.client_lang and args.tts_lang:
         game_lang = args.client_lang.lower().strip()
@@ -2001,6 +2018,7 @@ def main():
         narrator_voice=narrator_voice,
         volume=volume,
         speed=speed,
+        paragraph_pause_ms=paragraph_pause_ms,
         queue_mode=queue_mode,
         replay_hotkey=replay_hotkey,
         skip_hotkey=skip_hotkey,

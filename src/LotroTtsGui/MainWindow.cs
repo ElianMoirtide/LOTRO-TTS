@@ -53,6 +53,7 @@ namespace LotroTtsGui
         private Slider sliderSpeed = null!;
         private TextBlock lblSpeedTitle = null!;
         private volatile int currentSpeed = 100;
+        private int paragraphPauseMs = 550;
         private CancellationTokenSource? speedDebounceCts;
         private CheckBox chkQueueMode = null!;
         private CheckBox chkAudioDucking = null!;
@@ -1155,6 +1156,11 @@ namespace LotroTtsGui
                         lblSpeedTitle.Text = $"Speech Speed: {currentSpeed}%";
                     }
 
+                    if (root.TryGetProperty("paragraph_pause_ms", out var pp) && pp.TryGetInt32(out int ppMs))
+                    {
+                        paragraphPauseMs = Math.Clamp(ppMs, 0, 3000);
+                    }
+
                     if (root.TryGetProperty("stop_hotkey", out var sh) && !string.IsNullOrWhiteSpace(sh.GetString()))
                     {
                         stopHotkey = sh.GetString()!.ToLowerInvariant().Trim();
@@ -1350,6 +1356,7 @@ namespace LotroTtsGui
                     ["compute_mode"] = computeMode,
                     ["volume"] = volume,
                     ["speech_speed"] = speechSpeed,
+                    ["paragraph_pause_ms"] = paragraphPauseMs,
                     ["stop_hotkey"] = stopHotkey,
                     ["replay_hotkey"] = replayHotkey,
                     ["skip_hotkey"] = skipHotkey,
@@ -2457,7 +2464,7 @@ namespace LotroTtsGui
             bool narratorMode = chkNarratorMode.IsChecked ?? false;
             string narratorVoice = GetSelectedVoiceId(cmbNarratorVoice, savedNarratorVoice);
 
-            string args = $"-u \"scripts/lotro_service.py\" --client-lang {clientLang} --tts-lang {ttsLang} --mode {mode} --volume {volume} --speed {speed} --stop-hotkey {stopHotkey} --replay-hotkey {replayArg} --skip-hotkey {skipArg} --emit-duck-events --gui-ipc" +
+            string args = $"-u \"scripts/lotro_service.py\" --client-lang {clientLang} --tts-lang {ttsLang} --mode {mode} --volume {volume} --speed {speed} --paragraph-pause-ms {paragraphPauseMs} --stop-hotkey {stopHotkey} --replay-hotkey {replayArg} --skip-hotkey {skipArg} --emit-duck-events --gui-ipc" +
                           (qMode ? " --queue-mode" : "") +
                           (narratorMode ? $" --narrator-mode --narrator-voice {narratorVoice}" : "") +
                           (useMouse ? "" : " --no-mouse");
