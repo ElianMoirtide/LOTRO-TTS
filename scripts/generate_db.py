@@ -17,12 +17,14 @@ import sqlite3
 import subprocess
 import sys
 import time
+import tempfile
+from contextlib import closing
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
 # Bump whenever database schema or voice assignment semantics break compatibility with older DB builds
-DB_SCHEMA_VERSION = 1
-DEFAULT_APP_VERSION = "v2.0-rc7"
+DB_SCHEMA_VERSION = 3
+DEFAULT_APP_VERSION = "v2.0-rc8"
 
 # Add scripts directory to sys.path for embedded Python
 scripts_dir = Path(__file__).resolve().parent
@@ -220,6 +222,17 @@ def create_indexes(conn: sqlite3.Connection):
     cur.execute("CREATE INDEX IF NOT EXISTS idx_quest_texts_quest_id ON Quest_Texts(quest_id);")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_quest_texts_type ON Quest_Texts(text_type);")
     conn.commit()
+
+
+def create_opening_index(conn: sqlite3.Connection):
+    # Index compact opening phrases. Verify actual text after lookup to handle collisions.
+    from screen_reader import opening_keys
+    conn.execute("CREATE TABLE Openings (phrase INTEGER, text_row INTEGER, PRIMARY KEY (phrase, text_row)) WITHOUT ROWID")
+    rows = conn.execute("SELECT rowid, text_en, text_de, text_fr, text_es FROM Quest_Texts "
+                        "WHERE text_type IN ('bestower', 'dialog', 'description')")
+    conn.executemany("INSERT OR IGNORE INTO Openings VALUES (?, ?)",
+                     ((key, row[0]) for row in rows for text in row[1:] if text
+                      for key in opening_keys(text)))
 
 
 def resolve_app_version(base_dir: Path, explicit_version: str | None = None) -> str:
@@ -454,24 +467,30 @@ def check_database_status(
 
 def generate_database(src_dir: Path, output_db: Path, app_version: str | None = None):
     """Main generation logic."""
+    ensure_sources_available(src_dir)
+    output_db.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output_db.parent, prefix=".lotro-build-") as work:
+        staging = Path(work) / output_db.name
+        with closing(sqlite3.connect(staging)) as conn:
+            _build_database(conn, src_dir, staging, app_version)
+            if conn.execute("PRAGMA quick_check").fetchone() != ("ok",):
+                raise RuntimeError("New quest database failed integrity check")
+            if not conn.execute("SELECT 1 FROM Quest_Texts LIMIT 1").fetchone():
+                raise RuntimeError("No quest texts found")
+        # Never attach an old uncheckpointed WAL to a new database.
+        if output_db.exists() and Path(str(output_db) + "-wal").exists():
+            with closing(sqlite3.connect(output_db, timeout=1)) as old:
+                if old.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
+                    raise RuntimeError("Quest database busy. Stop the service and retry.")
+        os.replace(staging, output_db)
+
+
+def _build_database(conn, src_dir, output_db, app_version):
     from assign_voices import load_voice_pools, get_deterministic_voice_id
     from pack_catalog import PACK_DEFINITIONS, load_lotro_metadata, classify_quest_pack
 
     start_time = time.time()
     logger.info("Starting LOTRO-TTS SQLite database generation...")
-    logger.info(f"Source directory: {src_dir}")
-    logger.info(f"Target database:  {output_db}")
-
-    ensure_sources_available(src_dir)
-
-    output_db.parent.mkdir(parents=True, exist_ok=True)
-    if output_db.exists():
-        try:
-            output_db.unlink()
-        except OSError as e:
-            logger.warning(f"Could not remove existing database file {output_db}: {e}")
-
-    conn = sqlite3.connect(output_db)
     # Performance tuning for fast bulk insert
     conn.execute("PRAGMA synchronous = OFF;")
     conn.execute("PRAGMA journal_mode = MEMORY;")
@@ -873,22 +892,31 @@ def generate_database(src_dir: Path, output_db: Path, app_version: str | None = 
     logger.info(f"Parsed {len(quests_rows)} quests and {len(quest_texts_dict)} texts in {time.time() - t0:.2f}s")
 
     # Add any referenced quest-giving entities/objects to NPCs to preserve foreign key integrity
+    # Only inherit translations from one unambiguous source with matching race.
+    # Identity, gender and voice cannot be inferred safely from a shared name.
+    by_name = {}
+    for row in npcs_dict.values():
+        key = row[1]
+        by_name[key] = row if key not in by_name else None
     for nid, name_en in extra_referenced_npcs.items():
         if nid not in npcs_dict:
             clean_name = name_en.strip("'\"` \t\r\n") if name_en else ""
             race_info = (cached_races.get(clean_name) or cached_races.get(name_en) or {}) if name_en else {}
-            voice_id = get_deterministic_voice_id(nid, None, race_info.get("race"), voice_pools, default_narrator, name_en=name_en)
-            npcs_dict[nid] = (
-                nid,
-                name_en,
-                npc_localized_names["de"].get(nid),
-                npc_localized_names["fr"].get(nid),
-                npc_localized_names["es"].get(nid),
-                None,
-                race_info.get("race"),
-                race_info.get("url"),
-                voice_id
-            )
+            donor = by_name.get(name_en) if name_en else None
+            if donor and (not race_info.get("race") or donor[6] != race_info["race"] or any(
+                    npc_localized_names[lang].get(nid) not in (None, donor[i])
+                    for i, lang in enumerate(("de", "fr", "es"), start=2))):
+                donor = None
+            names = [npc_localized_names[lang].get(nid) or (donor[i] if donor else None)
+                     for i, lang in enumerate(("de", "fr", "es"), start=2)]
+            custom = next((custom_overrides[k] for name in (str(nid), name_en, clean_name, *names)
+                           if name for k in (name, name.lower()) if k in custom_overrides), {})
+            race = custom.get("race") or race_info.get("race")
+            gender = custom.get("gender")
+            voice_id = custom.get("voice_id") or get_deterministic_voice_id(
+                nid, gender, race, voice_pools, default_narrator, name_en=name_en)
+            npcs_dict[nid] = (nid, name_en, *names, gender, race,
+                               custom.get("url") or race_info.get("url"), voice_id)
     logger.info(f"Total NPCs (including quest interactables): {len(npcs_dict)}")
 
     # -------------------------------------------------------------
@@ -925,7 +953,7 @@ def generate_database(src_dir: Path, output_db: Path, app_version: str | None = 
     cur.execute("PRAGMA foreign_key_check;")
     fk_violations = cur.fetchall()
     if fk_violations:
-        logger.warning(f"Found {len(fk_violations)} foreign key violations: {fk_violations[:5]}")
+        raise RuntimeError(f"Found {len(fk_violations)} foreign key violations: {fk_violations[:5]}")
     else:
         logger.info("Foreign key check passed: 0 violations.")
 
@@ -951,13 +979,14 @@ def generate_database(src_dir: Path, output_db: Path, app_version: str | None = 
     logger.info("Creating database indexes...")
     t0 = time.time()
     create_indexes(conn)
+    create_opening_index(conn)
+    conn.commit()
     logger.info(f"Indexes created in {time.time() - t0:.2f}s")
 
     conn.execute("PRAGMA foreign_keys = ON;")
     conn.execute("PRAGMA synchronous = NORMAL;")
-    conn.execute("PRAGMA journal_mode = WAL;")
+    conn.execute("PRAGMA journal_mode = DELETE;")
     conn.commit()
-    conn.close()
 
     db_size_mb = output_db.stat().st_size / (1024 * 1024)
     total_time = time.time() - start_time

@@ -46,9 +46,9 @@ WIP:
   - **Standard Quests**: Reads the quest title via GPU-accelerated `RapidOCR` and retrieves the **complete, un-truncated original text** from `data/lotro.db` (even if parts are hidden behind in-game scrollbars).
   - **Instances & Dynamic Scenarios**: Reads the dialogue text directly from the screen when no static quest entry exists.
 - **Engineered for Speed & Natural Speech**:
-  - **Calibrated Speech Cadence**: Dynamic duration estimation and gentle trailing-syllable preservation prevent rushed speech or clipped word endings.
+  - **Calibrated Speech Cadence** — Separate synthesis for complete sentences helps preserve repeated opening words. The audio trimmer keeps quiet consonants near the end. When speech runs into the generation limit, the engine can retry once with more time.
   - **Sentence-Level Audio Streaming**: Begins speaking on the very first sentence while synthesizing subsequent sentences concurrently in the background.
-  - **Persistent Audio Caching**: Repeated dialogues play instantly with **0 ms latency**.
+  - **Persistent Audio Caching**: Repeated dialogues reuse completed audio files. Replay skips OCR and database lookup.
 
 ---
 
@@ -80,7 +80,7 @@ Simply launch the single-file GUI executable for your platform:
 3. Click **`▶ START LOTRO-TTS`** (or **`⚙ Setup TTS (GPU/CPU)`**):
    - **Step 1 (LOTRO Lua Plugin)**: If not yet installed, LOTRO-TTS automatically copies the Lua plugin into your LOTRO `Plugins/TTS` folder.
    - **Step 2 (TTS Environment)**: Prompts you to choose your compute backend (**NVIDIA GPU**, **AMD GPU**, or **CPU Mode**), and installs PyTorch, OmniVoice, sounddevice, and RapidOCR into `python/win64` (Windows) or `python/linux64` (Linux).
-   - **Step 3 (Quest Database)**: Automatically generates `data/lotro.db` (~140 MB, 18,074 NPCs & 15,489 Quests) in ~4 seconds and starts the background service!
+   - **Step 3 (Quest Database)**: Automatically generates `data/lotro.db` (including a searchable index of dialogue openings) and starts the background service!
 
 *In-Game Tip: Enable the plugin in LOTRO via the **Plugin Manager** at character selection or by typing `/plugins load tts` in chat.*
 
@@ -108,6 +108,16 @@ While `LOTRO-TTS.exe` is running in the background, you have full control over s
 - **Audio Ducking (Optional)**: Automatically lowers LOTRO's game audio to your chosen percentage while TTS speaks, and restores the original volume afterward.
 
 ---
+
+### Performance and updates
+
+The GUI rebuilds older quest databases for schema v3 on service start. The generator builds and checks a temporary database alongside the current file before replacing it. Keep enough free space for both files during the rebuild.
+
+If a quest title is unreadable, LOTRO-TTS also looks up phrases from the dialogue and verifies the match against the original text. This search tolerates missing accents and player names. A verified match uses the full database text and its NPC. The service logs a warning when only screen text is available.
+
+A repeated scan checks the title and first lines in the previous dialog location. If the match is uncertain, it checks the larger dialog or the full screen. A title in the quest tracker alone cannot confirm a cached dialog. GPU profiles encode diagnostic previews in the background. CPU-only mode finishes the reduced preview before inference.
+
+The console shows the OCR and lookup time. With the persistent audio stream, the service also logs the interval from trigger handling to the first output block. This includes queue waiting time and excludes device latency. Volume changes apply during playback. Speed and paragraph pause changes apply to the next dialogue.
 
 ## 🗣️ Pronunciation Dictionary
 
@@ -158,7 +168,7 @@ You can easily override or define metadata for any NPC by editing **`src/npc/npc
                                                  │
                                                  ├── 1. Direct Window Capture & CUDA OCR (RapidOCR)
                                                  │      - Captures LOTRO DWM surface (DPI & 4K aware).
-                                                 │      - Fast-path title strip scanning with geometry cache.
+                                                 │      - Check cached title, dialog controls and opening lines.
                                                  │
                                                  ├── 2. Text & Speaker Resolution (SQLite: data/lotro.db)
                                                  │      - Quests: Full un-truncated text in DE / EN / FR / ES.
@@ -167,7 +177,7 @@ You can easily override or define metadata for any NPC by editing **`src/npc/npc
                                                  │        voice actor & 16,000+ NPCs by race/gender pool.
                                                  │
                                                  ├── 3. Audio Cache Check
-                                                 │      - Previously generated line? -> Instant playback (0 ms)!
+                                                 │      - Previously generated line? -> Play cached audio.
                                                  │
                                                  └── 4. Zero-Shot Speech Synthesis (OmniVoice)
                                                         - Calibrated duration & intact word-final syllables.
@@ -236,7 +246,7 @@ LOTRO-TTS/
 ├── LOTRO-TTS                 # All-in-One GUI Launcher (Linux standalone binary)
 ├── README.md                 # Project documentation
 ├── data/
-│   ├── lotro.db              # Generated SQLite Database (18,074 NPCs, 15,489 Quests)
+│   ├── lotro.db              # Generated SQLite quest database
 │   ├── pronunciation.json    # Built-in Middle-earth pronunciation rules (+ pronunciation_custom.json)
 │   └── voices/               # 190 Quest-Verified Voice Profiles per language (570 .ogg files)
 │       ├── de/               # German reference audio profiles & voice_index.json

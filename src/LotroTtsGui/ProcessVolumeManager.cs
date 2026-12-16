@@ -27,20 +27,6 @@ namespace LotroTtsGui
             get { lock (duckLock) return isLotroDucked; }
         }
 
-        public static void SetProcessVolume(int pid, int volumePercent)
-        {
-            volumePercent = Math.Clamp(volumePercent, 0, 100);
-
-            if (OperatingSystem.IsWindows())
-            {
-                ApplyWindowsProcessVolume(pid, volumePercent);
-            }
-            else if (OperatingSystem.IsLinux())
-            {
-                ApplyLinuxProcessVolume(pid, volumePercent);
-            }
-        }
-
         public static void ApplyLotroDuckVolume(int duckPercent)
         {
             duckPercent = Math.Clamp(duckPercent, 0, 100);
@@ -128,52 +114,6 @@ namespace LotroTtsGui
             }
             catch { }
             return pids;
-        }
-
-        private static void ApplyLinuxProcessVolume(int pid, int volumePercent)
-        {
-            // On Linux, audio streams are one-shot and transient. System sink-inputs
-            // vanish as soon as playback stops.
-            // 1. For persistent reliability: scripts/tts_speaker.py reads config.json
-            //    and scales all audio buffers before playback.
-            // 2. For live mid-sentence volume changes: if a stream is actively playing,
-            //    we also adjust its current sink-input in real-time via pactl.
-            try
-            {
-                string? output = RunPactl("list sink-inputs");
-                if (string.IsNullOrEmpty(output)) return;
-
-                var blocks = output.Split(new[] { "Sink Input #" }, StringSplitOptions.RemoveEmptyEntries);
-                foreach (var block in blocks)
-                {
-                    var idMatch = Regex.Match(block, @"^(\d+)");
-                    if (!idMatch.Success) continue;
-                    string sinkId = idMatch.Groups[1].Value;
-
-                    bool match = false;
-                    var pidMatch = Regex.Match(block, @"application\.process\.id\s*=\s*""?(\d+)""?");
-                    if (pidMatch.Success && pid > 0 && pidMatch.Groups[1].Value == pid.ToString())
-                    {
-                        match = true;
-                    }
-                    else if (block.Contains("python", StringComparison.OrdinalIgnoreCase) ||
-                             block.Contains("LOTRO-TTS", StringComparison.OrdinalIgnoreCase) ||
-                             block.Contains("pw-cat", StringComparison.OrdinalIgnoreCase) ||
-                             block.Contains("paplay", StringComparison.OrdinalIgnoreCase))
-                    {
-                        match = true;
-                    }
-
-                    if (match)
-                    {
-                        RunPactl($"set-sink-input-volume {sinkId} {volumePercent}%");
-                    }
-                }
-            }
-            catch
-            {
-                // Ignore if pactl is not installed or daemon is unavailable
-            }
         }
 
         private static void ApplyLinuxLotroDuck(int duckPercent)
@@ -320,38 +260,6 @@ namespace LotroTtsGui
             {
                 return null;
             }
-        }
-
-        [SupportedOSPlatform("windows")]
-        private static void ApplyWindowsProcessVolume(int targetPid, int volumePercent)
-        {
-            float normVol = Math.Clamp(volumePercent / 100.0f, 0.0f, 1.0f);
-            Guid emptyGuid = Guid.Empty;
-            var nameCache = new Dictionary<uint, bool>();
-
-            ForEachWindowsAudioSession((sessionKey, pid, vol) =>
-            {
-                bool match = false;
-                if (targetPid > 0 && pid == (uint)targetPid)
-                {
-                    match = true;
-                }
-                else
-                {
-                    if (!nameCache.TryGetValue(pid, out match))
-                    {
-                        string? pName = TryGetProcessName(pid);
-                        match = string.Equals(pName, "python", StringComparison.OrdinalIgnoreCase) ||
-                                string.Equals(pName, "pythonw", StringComparison.OrdinalIgnoreCase);
-                        nameCache[pid] = match;
-                    }
-                }
-
-                if (match && vol.GetMasterVolume(out float curVol) == 0 && Math.Abs(curVol - normVol) > 0.005f)
-                {
-                    vol.SetMasterVolume(normVol, ref emptyGuid);
-                }
-            });
         }
 
         [SupportedOSPlatform("windows")]

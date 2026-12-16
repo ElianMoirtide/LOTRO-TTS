@@ -12,11 +12,26 @@ import sys
 import sqlite3
 import threading
 import unicodedata
-from collections import defaultdict
+import zlib
+from array import array
+from collections import Counter, defaultdict
 from difflib import SequenceMatcher
 from pathlib import Path
 from dataclasses import dataclass
 from typing import Optional, Tuple, Dict, Any, List, Set
+
+
+def opening_keys(text, *, scanning=False):
+    """Index spaced four-word phrases, probe every offset to tolerate missing words.
+
+    Only the lookup keys lose accents. Skip placeholders entirely so a character
+    name or a gender variant cannot shift every subsequent phrase out of reach.
+    """
+    head = re.sub(r"\$\{[^}]*\}", " ", text[:512])
+    folded = unicodedata.normalize("NFKD", head.casefold())
+    words = re.findall(r"\w+", re.sub(r"[\u0300-\u036f]", "", folded))
+    for i in range(0, min(len(words) - 3, 40 if scanning else 24), 1 if scanning else 4):
+        yield zlib.crc32(" ".join(words[i:i + 4]).encode())
 
 
 def normalize_text_for_matching(text: str) -> str:
@@ -163,12 +178,9 @@ class LotroScreenReader:
             "fr": defaultdict(list),
             "es": defaultdict(list),
         }
-        self._all_titles: Dict[str, List[Tuple[str, int, Set[str], int, str]]] = {
-            "de": [],
-            "en": [],
-            "fr": [],
-            "es": [],
-        }
+        self._all_titles = {lang: [] for lang in self._exact_titles}
+        self._postings = {lang: defaultdict(lambda: array("I")) for lang in self._exact_titles}
+        self._frame_shape = None
 
         if self.db_path.exists():
             self._init_quest_index()
@@ -223,31 +235,73 @@ class LotroScreenReader:
         return {s[i : i + 3] for i in range(len(s) - 2)}
 
     def _init_quest_index(self):
-        """Loads and normalizes all quest titles from lotro.db into memory once (~35ms)."""
+        """One compact array of title offsets per distinct trigram, shared across titles."""
         if self._quest_index_loaded or not self.db_path.exists():
             return
         try:
             conn = self._get_db_conn()
             if conn is None:
                 return
-            rows = conn.execute("SELECT id, title_de, title_en, title_fr, title_es FROM Quests").fetchall()
-
-            col_langs = ((1, "de"), (2, "en"), (3, "fr"), (4, "es"))
+            rows = conn.execute("SELECT id, title_de, title_en, title_fr, title_es FROM Quests")
             for row in rows:
-                qid = row[0]
-                for col_idx, lang_key in col_langs:
-                    raw_t = row[col_idx]
-                    if raw_t:
-                        norm_t = normalize_text_for_matching(raw_t)
-                        if norm_t:
-                            self._exact_titles[lang_key][norm_t].append((qid, raw_t))
-                            self._all_titles[lang_key].append(
-                                (norm_t, len(norm_t), self._trigrams(norm_t), qid, raw_t)
-                            )
-
+                for lang, raw in zip(self._exact_titles, row[1:]):
+                    norm = normalize_text_for_matching(raw)
+                    if not norm:
+                        continue
+                    self._exact_titles[lang][norm].append((row[0], raw))
+                    titles = self._all_titles[lang]
+                    idx = len(titles)
+                    titles.append((norm, row[0], raw))
+                    postings = self._postings[lang]
+                    for gram in self._trigrams(norm):
+                        postings[gram].append(idx)
+            st = self.db_path.stat()
+            self._db_sig = (st.st_mtime_ns, st.st_size)
             self._quest_index_loaded = True
         except Exception as e:
+            self._reset_index()
             print(f"[LotroScreenReader] Quest index preload notice: {e}", file=sys.stderr)
+
+    def _reset_index(self):
+        for index in (self._all_titles, self._exact_titles, self._postings):
+            for entries in index.values():
+                entries.clear()
+        self._quest_index_loaded = False
+        self._db_sig = None
+
+    def _check_index(self):
+        try:
+            st = self.db_path.stat()
+            sig = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            sig = None
+        if self._db_sig != sig:
+            self._reset_index()
+            self.cached_window_box = self.cached_title_strip = None
+            self._init_quest_index()
+
+    def _substring_matches(self, query, languages):
+        # Every substring covering >= 75% of a query of length >= 6 contains
+        # its middle trigram. Longer titles containing the query do too.
+        size = len(query)
+        mid = (size - 3) // 2
+        gram = query[mid:mid + 3]
+        for lang in languages:
+            best, matches = 0, []
+            titles = self._all_titles[lang]
+            for idx in self._postings[lang].get(gram, ()):
+                norm, qid, raw = titles[idx]
+                n = len(norm)
+                if n < max(6, best) or 4 * min(n, size) < 3 * max(n, size):
+                    continue
+                if query in norm or norm in query:
+                    if n > best:
+                        best = n
+                        matches.clear()
+                    matches.append((qid, raw))
+            if matches:
+                return matches
+        return []
 
     def _init_ocr(self):
         """Pre-warms and initializes RapidOCR engine (CUDA HEURISTIC when enabled, else CPU)."""
@@ -262,7 +316,7 @@ class LotroScreenReader:
                     if torch.cuda.is_available():
                         torch_lib = Path(torch.__file__).parent / "lib"
                         if torch_lib.exists():
-                            os.environ["PATH"] = str(torch_lib) + ";" + os.environ.get("PATH", "")
+                            os.environ["PATH"] = str(torch_lib) + os.pathsep + os.environ.get("PATH", "")
                             try:
                                 os.add_dll_directory(str(torch_lib))
                             except Exception:
@@ -339,7 +393,7 @@ class LotroScreenReader:
     @staticmethod
     def _is_level_meta(b: Dict[str, Any]) -> bool:
         n = b["norm"]
-        if any(n.startswith(p) for p in LEVEL_META_PREFIXES):
+        if n == "typ" or re.match(r"^Typ\s*[:;]", b["text"], re.I) or any(n.startswith(p) for p in LEVEL_META_PREFIXES):
             return True
         if re.search(r"^(qu[ei]stlevel|aufgabenstufe|niveaude?qu|nivea[ud]\b|ty[pf]esolo|ty[pf]efellowship|ty[pf]e|tyti)", n):
             return True
@@ -554,9 +608,9 @@ class LotroScreenReader:
         self, full_screen_img, target_npc: str = "", lang: str = "de", player_info: PlayerInfo = PlayerInfo()
     ) -> Dict[str, Any]:
         """
-        Scans using the cached dialog window bounding box in a single OCR pass (~30ms)
+        Scans the cached title and opening lines of a verified quest
         when the dialog stays open at the same position.
-        Automatically detects moved/closed windows and falls back to full-screen anchor scan (~0.20s).
+        Otherwise checks the full dialog or falls back to a full-screen anchor scan.
         """
         import numpy as np
         from PIL import Image
@@ -565,6 +619,10 @@ class LotroScreenReader:
             full_screen_img = np.array(full_screen_img)
 
         h, w = full_screen_img.shape[:2]
+        self._check_index()
+        if self._frame_shape is not None and self._frame_shape != (h, w):
+            self.cached_window_box = self.cached_title_strip = None
+        self._frame_shape = (h, w)
 
         # 1. Single-pass Fast-Path on cached dialog bounding box
         if self.cached_window_box:
@@ -574,29 +632,32 @@ class LotroScreenReader:
             cx2, cy2 = min(w, wx2 + pad), min(h, wy2 + pad)
 
             if cx2 - cx1 > 120 and cy2 - cy1 > 80:
-                win_crop = full_screen_img[cy1:cy2, cx1:cx2]
-                res = self._scan_array(
-                    win_crop,
-                    target_npc=target_npc,
-                    lang=lang,
-                    require_anchors=False,
-                    cropped_fast_path=True,
-                    offset=(cx1, cy1),
-                    player_info=player_info,
-                )
-                # Only trust the cropped fast-path if we got a verified DB match with a non-empty title.
-                # If the dialog moved, resized, or has a different layout (e.g. object/riddle quests),
-                # the stale crop can clip the title bar and misread a body line as the title -> fall back
-                # to the anchor-verified full-screen scan so we never return truncated OCR from a stale box.
-                if res.get("final_text") and (res.get("title") or "").strip() and res.get("db_text"):
-                    print(f"[LotroScreenReader] Fast-path cropped dialog scan: '{res['title']}' ({lang.upper()})")
-                    return res
+                # A cached title alone can also be present in the quest tracker.
+                # Only try the short crop for previously verified standard layouts.
+                short_end = cy2
+                if self.cached_title_strip:
+                    strip_bottom = self.cached_title_strip[3]
+                    short_end = min(cy2, strip_bottom + max(80, strip_bottom - cy1))
+                ends = [short_end, cy2] if cy1 + 100 < short_end < cy2 - 60 else [cy2]
+                for end in ends:
+                    res = self._scan_array(
+                        full_screen_img[cy1:end, cx1:cx2], target_npc=target_npc,
+                        lang=lang, require_anchors=False, cropped_fast_path=True,
+                        offset=(cx1, cy1), player_info=player_info,
+                        short_crop=end < cy2,
+                    )
+                    if res.get("final_text") and (res.get("title") or "").strip() and res.get("db_text"):
+                        res.pop("_title_strip", None)
+                        print(f"[LotroScreenReader] Fast-path cropped dialog scan: '{res['title']}' ({lang.upper()})")
+                        return res
+                    if res.get("_stale"):
+                        break
 
             # Dialog moved, resized, closed, or did not match DB -> invalidate stale cache before full-screen scan
             self.cached_window_box = None
             self.cached_title_strip = None
 
-        # 2. Full-Screen Anchor-Verified Scan (~0.18s - 0.30s on GPU)
+        # 2. Full-screen anchor-verified scan
         res = self._scan_array(
             full_screen_img,
             target_npc=target_npc,
@@ -605,7 +666,7 @@ class LotroScreenReader:
             offset=(0, 0),
             player_info=player_info,
         )
-        if res.get("final_text") and res.get("window_box") and res.get("_title_strip"):
+        if res.get("final_text") and res.get("window_box") and res.get("db_text"):
             self.cached_window_box = res["window_box"]
             self.cached_title_strip = res.pop("_title_strip")
             print(f"[LotroScreenReader] Cached dialog window geometry: {self.cached_window_box}")
@@ -634,6 +695,7 @@ class LotroScreenReader:
         h, w = img.shape[:2]
         # Full 16:9 / ultrawide screens (or >=1800px desktop captures) use anchor verification;
         # standalone pre-cropped dialog panels (~1.44 aspect ratio, <1700px wide) allow relaxed matching.
+        self._check_index()
         is_full_desktop = (w >= 1800 and h >= 950) or (w >= 960 and (w / float(max(1, h))) >= 1.68)
         res = self._scan_array(
             img,
@@ -654,6 +716,7 @@ class LotroScreenReader:
         cropped_fast_path: bool = False,
         offset: Tuple[int, int] = (0, 0),
         player_info: PlayerInfo = PlayerInfo(),
+        short_crop: bool = False,
     ) -> Dict[str, Any]:
         empty_res = {
             "window_type": "unknown",
@@ -696,18 +759,16 @@ class LotroScreenReader:
         obj_boxes = [b for b in boxes if self._is_objective_hdr(b) and not is_inside_chat(b)]
         btn_boxes = [b for b in boxes if self._is_dialog_btn(b) and not is_inside_chat(b)]
 
+        controls = {id(b) for b in hud_alerts + level_boxes + obj_boxes + btn_boxes}
         non_ctrl_boxes = [
-            bx for bx in boxes
-            if not (
-                self._is_hud_alert(bx)
-                or self._is_level_meta(bx)
-                or self._is_objective_hdr(bx)
-                or self._is_dialog_btn(bx)
-                or self._is_chat_or_hud_noise(bx)
-                or is_inside_chat(bx)
-            )
+            b for b in boxes if id(b) not in controls
+            and not self._is_chat_or_hud_noise(b) and not is_inside_chat(b)
         ]
+        if cropped_fast_path and not (level_boxes or obj_boxes or btn_boxes):
+            # The full scan can still recover anchorless instances and riddles.
+            return dict(empty_res, _stale=True)
 
+        has_db = self._quest_index_loaded
         best_candidate = None
         best_score = -1e9
 
@@ -734,11 +795,12 @@ class LotroScreenReader:
             win_left_est = max(0.0, tx - half_w)
             win_right_est = min(float(w), tx + half_w)
 
-            # A dialog title bar is ALWAYS at the top of its dialog: reject if a QUEST LEVEL header sits above b,
-            # or if a NEXT OBJECTIVE header sits above/left of b (allow Line 1 in the left column beside NEXT OBJECTIVE).
+            # A dialog title bar is above the level row. A detached value
+            # beside "TYP:" (e.g. "Kleine Gefährtengruppe") isn't a title.
+            # Allow the first dialogue line beside NEXT OBJECTIVE.
             has_header_above = any(
                 win_left_est <= hdr["center_x"] <= win_right_est
-                and 0 < (b["y_min"] - hdr["y_min"]) <= max_win_h * 0.85
+                and -hdr["h"] * 0.45 <= (b["y_min"] - hdr["y_min"]) <= max_win_h * 0.85
                 for hdr in level_boxes
             ) or any(
                 win_left_est <= hdr["center_x"] <= win_right_est
@@ -763,7 +825,7 @@ class LotroScreenReader:
             clean_t = re.sub(r"^[^\w\s]+|[^\w\s]+$", "", b["text"]).strip()
             q_id = None
             db_title = None
-            if self.db_path.exists():
+            if has_db:
                 matched_qid, matched_raw_t = self._quick_match_title(clean_t, lang=lang)
                 if matched_qid:
                     q_id = matched_qid
@@ -854,10 +916,13 @@ class LotroScreenReader:
             body_char_count = sum(len((ln["text"] or "").strip()) for ln in body_lines)
             has_strong_prose_block = has_aligned_paragraph and len(body_lines) >= 5 and body_char_count >= 160
 
-            # On full-screen scans, require a LOTRO Dialog UI anchor, a DB-matched quest title,
-            # or a clear multi-line left-aligned dialogue prose block (e.g. dark/skirmish dialogs with empty right pane)
-            has_dialog_anchor = bool(local_levels or local_objs or local_btns or is_inst_prefix or q_id or has_strong_prose_block)
-            if require_anchors and not has_dialog_anchor:
+            # A tracker entry can perfectly match a DB title AND an objective.
+            # Require layout evidence independent of the DB for every cached hit.
+            ui_anchor = bool(local_levels or local_objs or local_btns)
+            if cropped_fast_path and (not ui_anchor or not body_lines):
+                continue
+            if require_anchors and not (ui_anchor or is_inst_prefix or has_strong_prose_block
+                                        or (q_id and has_aligned_paragraph)):
                 continue
 
             # Score candidate
@@ -902,11 +967,6 @@ class LotroScreenReader:
             if not q_id and (not body_lines or body_char_count < 12):
                 continue
 
-            # In single-pass fast-path crop mode, require a real dialog anchor or DB quest match
-            # so moving a dialog on a dark background immediately invalidates the stale crop cache
-            if cropped_fast_path and not (has_dialog_anchor or q_id):
-                continue
-
             # In pre-cropped standalone dialog mode, favor top-center box
             if not require_anchors and b["y_min"] < h * 0.20 and 0.15 * w < tx < 0.85 * w:
                 score += 80.0
@@ -914,6 +974,29 @@ class LotroScreenReader:
             if score > best_score:
                 best_score = score
                 best_candidate = (b, clean_t, local_levels, local_objs, local_btns, body_lines, q_id, db_title, b_is_body_first_line)
+
+        # A low-contrast title may vanish completely. Recover the left column
+        # from a level/type row and the objective column, never from a tracker
+        # alone. Keep real titles in preference to a layout-only hypothesis.
+        if not short_crop and (best_candidate is None or not best_candidate[2]):
+            for level in sorted(level_boxes, key=lambda a: a["y_min"]):
+                objs = [a for a in obj_boxes if a["x_min"] > level["x_min"]
+                        and 0 < a["y_min"] - level["y_min"] < max(100, level["h"] * 5)
+                        and a["x_min"] - level["x_min"] < level["h"] * 24]
+                if not objs:
+                    continue
+                obj = min(objs, key=lambda a: a["y_min"])
+                split = obj["x_min"]
+                left = max(0, split - level["h"] * 24)
+                buttons = [a for a in btn_boxes if left < a["center_x"] < split + level["h"] * 12
+                           and a["y_min"] > obj["y_max"]]
+                bottom = min((a["y_min"] for a in buttons), default=h)
+                lines = [a for a in non_ctrl_boxes if left <= a["x_min"] and a["center_x"] < split - 10
+                         and obj["y_min"] - level["h"] * 0.5 <= a["y_min"] < bottom]
+                if len(lines) < 2:
+                    continue
+                best_candidate = (level, "", [level], objs, buttons, lines, None, None, False)
+                break
 
         if best_candidate is None:
             return empty_res
@@ -937,7 +1020,7 @@ class LotroScreenReader:
             if not t:
                 continue
             if lang.lower() == "de":
-                t = re.sub(r"^['\"]?[TtIil][ce]h\b", "'Ich", t)
+                t = re.sub(r"^(['\"]?)[TtIil][ce]h\b", r"\1Ich", t)
                 t = re.sub(r"\bStraBe\b", "Straße", t)
                 t = re.sub(r"\bZahesten\b", "Zähesten", t)
 
@@ -955,17 +1038,26 @@ class LotroScreenReader:
             paragraphs.append(" ".join(current_para_parts))
 
         dialog_text = "\n\n".join(paragraphs)
+        if short_crop:
+            # Only trust a unique exact title and enough dialogue to distinguish
+            # stages. A partial OCR-only result must never reach the caller.
+            exact = self._exact_titles.get(lang.lower(), {}).get(normalize_text_for_matching(clean_title), ())
+            if len(exact) != 1 or len(dialog_text) < 60 or not local_levels or b_is_body_first_line:
+                return empty_res
         db_text = None
         q_npc_id = None
         q_text_id = None
 
         # Authoritative dialogue matching: Match screen dialog text against quest rows in lotro.db
-        if self.db_path.exists():
+        if has_db:
             matched_qid, matched_title, matched_db_text, matched_npc_id, matched_text_id = (
                 self._match_title_in_db_with_npc(
                     final_title, target_npc=target_npc, lang=lang, dialog_text=dialog_text, player_info=player_info
                 )
             )
+            if short_crop and (not matched_db_text or matched_qid != exact[0][0]
+                                or self._score_dialogue_match(dialog_text, matched_db_text) < 0.65):
+                return empty_res
             if matched_db_text:
                 q_id = matched_qid
                 final_title = matched_title or final_title
@@ -973,6 +1065,9 @@ class LotroScreenReader:
                 q_npc_id = matched_npc_id
                 q_text_id = matched_text_id
 
+        if not db_text:
+            # A layout-scoring title hint is not a resolved cross-language quest.
+            q_id = None
         final_text = db_text if db_text else dialog_text
 
         # Compute tight dialog window bounding box strictly from THIS dialog's constituent boxes
@@ -980,7 +1075,7 @@ class LotroScreenReader:
         ox, oy = offset
         win_x1 = int(min(c["x_min"] for c in dialog_constituents)) + ox
         win_y1 = int(min(c["y_min"] for c in dialog_constituents)) + oy
-        if b_is_body_first_line:
+        if b_is_body_first_line or not clean_title:
             win_y1 = max(0, win_y1 - int(title_box["h"] * 2.4))
         win_x2 = int(max(c["x_max"] for c in dialog_constituents)) + ox
         win_y2 = int(max(c["y_max"] for c in dialog_constituents)) + oy
@@ -1008,13 +1103,11 @@ class LotroScreenReader:
             "quest_text_id": q_text_id,
             "npc_id": q_npc_id,
             "window_box": window_box,
-            "_title_strip": title_strip,
+            "_title_strip": title_strip if local_levels and db_text else None,
         }
 
     def _quick_match_title(self, title: str, lang: str = "de") -> Tuple[Optional[int], Optional[str]]:
         """Fast title lookup against in-memory quest index for scoring (~0.05ms)."""
-        if not self.db_path.exists():
-            return None, None
         self._init_quest_index()
         norm_query = normalize_text_for_matching(title)
         if not norm_query or len(norm_query) < 3:
@@ -1031,21 +1124,9 @@ class LotroScreenReader:
                 return exact[0]
 
         if len(norm_query) >= 6:
-            qlen = len(norm_query)
-            best_len = 0
-            best_match = None
-            for l_key in lang_order:
-                for norm_t, tlen, _, qid, raw_t in self._all_titles.get(l_key, ()):
-                    if tlen < 6:
-                        continue
-                    ratio = (qlen / float(tlen)) if qlen <= tlen else (tlen / float(qlen))
-                    if ratio >= 0.75 and (norm_query in norm_t or norm_t in norm_query):
-                        if tlen > best_len:
-                            best_len = tlen
-                            best_match = (qid, raw_t)
-                if best_match:
-                    return best_match
-
+            matches = self._substring_matches(norm_query, lang_order)
+            if matches:
+                return matches[0]
         return None, None
 
     @staticmethod
@@ -1122,7 +1203,8 @@ class LotroScreenReader:
             escaped_chunks = [re.sub(r"\\ ", r"\\s+", re.escape(c)) for c in chunks]
             return r"\S+(?:\s+\S+){0,3}?".join(escaped_chunks)
 
-        prefix_raw = parts[0][-30:].strip()
+        # OCR often loses the opening quotation mark on the first line.
+        prefix_raw = parts[0].lstrip("'\"«„“‘ ")[-30:].strip()
         suffix_raw = parts[1][:30].strip()
         has_fixed_prefix = bool(prefix_raw.replace(sentinel, "").strip())
         has_fixed_suffix = bool(suffix_raw.replace(sentinel, "").strip())
@@ -1142,6 +1224,68 @@ class LotroScreenReader:
 
         m = re.search(reg, ocr_text, re.IGNORECASE)
         return m.group(1).strip() if m else ""
+
+    def _match_dialogue_opening(self, dialogue, lang, player_info):
+        """Recover the quest and stage when the title is absent or misleading."""
+        missing = (None, None, None, None, None)
+        if not dialogue or len(dialogue.strip()) < 20:
+            return missing
+        conn = self._get_db_conn()
+        if conn is None:
+            return missing
+        head = normalize_text_for_matching(dialogue[:512])[:180]
+        keys = list(set(opening_keys(dialogue, scanning=True)))
+        if not keys or len(head) < 16:
+            return missing
+        try:
+            if conn.execute("PRAGMA user_version").fetchone()[0] >= 3:
+                slots = ",".join("?" for _ in keys)
+                where = f"""qt.rowid IN (
+                    SELECT text_row FROM Openings WHERE phrase IN ({slots})
+                    GROUP BY text_row ORDER BY count(*) DESC LIMIT 64
+                )"""
+                params = keys
+            else:
+                # A CLI user may still have the older exact-phrase index.
+                # Include later phrases beyond player names and OCR errors.
+                words = re.findall(r"\w+", dialogue[:512])
+                params = ["%" + "%".join(words[i:i + 5]) + "%"
+                          for i in (0, 2, 4, 9, 15, 20, 25) if len(words) >= i + 5]
+                if not params:
+                    return missing
+                where = " OR ".join(f"qt.text_{lang} LIKE ?" for _ in params)
+            rows = conn.execute(f"""
+                SELECT q.id, q.title_{lang}, q.title_en, qt.text_{lang}, qt.npc_id, qt.id
+                FROM Quest_Texts qt JOIN Quests q ON q.id = qt.quest_id
+                WHERE ({where}) AND qt.text_type IN ('bestower', 'dialog', 'description')
+                LIMIT 64
+            """, params)
+            matches = []
+            for qid, title, en, body, npc, tid in rows:
+                if not body:
+                    continue
+                # A hash hit is only a candidate. Verify the surrounding prose
+                # and reject ambiguous openings shared by different stages.
+                normalized = normalize_text_for_matching(re.sub(r"\$\{[^}]*\}", "", body[:512]))
+                sample = normalized[:len(head)]
+                matcher = SequenceMatcher(None, head, sample, autojunk=False)
+                if matcher.quick_ratio() < 0.75:
+                    continue
+                similarity = matcher.ratio()
+                if similarity >= (0.90 if len(head) < 40 else 0.75):
+                    matches.append((similarity, qid, title or en, body, npc, tid))
+            if not matches:
+                return missing
+            matches.sort(key=lambda r: r[0], reverse=True)
+            score, qid, title, body, npc, tid = matches[0]
+            if any(score - other[0] < 0.04 and other[1:] != matches[0][1:] for other in matches[1:]):
+                return missing
+            name = self._extract_player_name_from_ocr(body, dialogue)
+            formatted = self._format_player_placeholders(body, lang, player_name=name, player_info=player_info)
+            return qid, title, formatted, npc, tid
+        except sqlite3.Error as e:
+            print(f"[LotroScreenReader] Dialogue fallback error: {e}", file=sys.stderr)
+            return missing
 
     def _match_title_in_db(
         self, title: str, target_npc: str = "", lang: str = "de", dialog_text: str = ""
@@ -1187,21 +1331,7 @@ class LotroScreenReader:
 
         # 2. Length-guarded substring match (handles slight OCR edge clipping without false-matching short words)
         if not candidate_matches and norm_query and len(norm_query) >= 6:
-            qlen = len(norm_query)
-            best_len = 0
-            for l_key in lang_order:
-                for norm_t, tlen, _, qid, raw_t in self._all_titles.get(l_key, ()):
-                    if tlen < 6:
-                        continue
-                    ratio = (qlen / float(tlen)) if qlen <= tlen else (tlen / float(qlen))
-                    if ratio >= 0.75 and (norm_query in norm_t or norm_t in norm_query):
-                        if tlen > best_len:
-                            best_len = tlen
-                            candidate_matches = [(qid, raw_t)]
-                        elif tlen == best_len:
-                            candidate_matches.append((qid, raw_t))
-                if candidate_matches:
-                    break
+            candidate_matches = self._substring_matches(norm_query, lang_order)
 
         # 3. Trigram-filtered fuzzy match (~1.5ms) for small-caps OCR substitutions (e.g. 'YOURSFLF' -> 'YOURSELF')
         if not candidate_matches and norm_query and len(norm_query) >= 6:
@@ -1211,10 +1341,11 @@ class LotroScreenReader:
             max_len_diff = max(3, int(qlen * 0.25))
             best_sim = 0.835
             for l_key in lang_order:
-                for norm_t, tlen, t_tri, qid, raw_t in self._all_titles.get(l_key, ()):
-                    if abs(tlen - qlen) > max_len_diff:
-                        continue
-                    if len(q_tri & t_tri) < min_shared:
+                postings = self._postings[l_key]
+                counts = Counter(idx for gram in q_tri for idx in postings.get(gram, ()))
+                for idx in sorted(i for i, count in counts.items() if count >= min_shared):
+                    norm_t, qid, raw_t = self._all_titles[l_key][idx]
+                    if abs(len(norm_t) - qlen) > max_len_diff:
                         continue
                     sim = SequenceMatcher(None, norm_query, norm_t).ratio()
                     if sim > best_sim + 1e-6:
@@ -1237,14 +1368,14 @@ class LotroScreenReader:
                     f"""
                     SELECT q.id, q.title_{lang_clean}, q.title_en, qt.{text_col}, qt.text_en, qt.npc_id, qt.id, qt.text_type,
                            n.name_de, n.name_en, n.name_fr, n.name_es
-                    FROM Quests q
-                    JOIN Quest_Texts qt ON q.id = qt.quest_id
-                    JOIN NPCs n ON qt.npc_id = n.id
+                    FROM NPCs n
+                    CROSS JOIN Quest_Texts qt ON qt.npc_id = n.id
+                    JOIN Quests q ON q.id = qt.quest_id
                     WHERE (
-                        LOWER(COALESCE(n.name_de, '')) = LOWER(?) OR
-                        LOWER(COALESCE(n.name_en, '')) = LOWER(?) OR
-                        LOWER(COALESCE(n.name_fr, '')) = LOWER(?) OR
-                        LOWER(COALESCE(n.name_es, '')) = LOWER(?)
+                        LOWER(n.name_de) = LOWER(?) OR
+                        LOWER(n.name_en) = LOWER(?) OR
+                        LOWER(n.name_fr) = LOWER(?) OR
+                        LOWER(n.name_es) = LOWER(?)
                     ) AND qt.text_type IN ('bestower', 'dialog', 'description')
                     """,
                     (target_npc, target_npc, target_npc, target_npc),
@@ -1281,79 +1412,8 @@ class LotroScreenReader:
             except Exception as e:
                 print(f"[LotroScreenReader] NPC fallback error: {e}", file=sys.stderr)
 
-        # 4b. Exact Opening-Phrase Fallback (when title bar is illegible or omitted, e.g. dark-blue instance headers)
-        # Only matches if the first 5-8 consecutive words appear in exact order in the DB text;
-        # otherwise falls back cleanly to reading the full OCR text.
-        if not candidate_matches and dialog_text and len(dialog_text.strip()) >= 20:
-            try:
-                opening_tokens = re.findall(r"[A-Za-zÀ-ÖØ-öø-ÿ0-9'-]+", dialog_text)[:20]
-                phrases: List[Tuple[str, str]] = []
-                if len(opening_tokens) >= 6:
-                    phrases.append(("%".join(opening_tokens[:6]), normalize_text_for_matching("".join(opening_tokens[:6]))))
-                elif len(opening_tokens) >= 5:
-                    phrases.append(("%".join(opening_tokens[:5]), normalize_text_for_matching("".join(opening_tokens[:5]))))
-                if len(opening_tokens) >= 8:
-                    phrases.append(("%".join(opening_tokens[2:8]), normalize_text_for_matching("".join(opening_tokens[2:8]))))
-                # Additional later windows so an OCR typo/umlaut glitch in the first 1-4 words never breaks DB matching
-                if len(opening_tokens) >= 10:
-                    phrases.append(("%".join(opening_tokens[4:10]), normalize_text_for_matching("".join(opening_tokens[4:10]))))
-                if len(opening_tokens) >= 15:
-                    phrases.append(("%".join(opening_tokens[9:15]), normalize_text_for_matching("".join(opening_tokens[9:15]))))
-
-                if phrases:
-                    conn = self._get_db_conn()
-                    if conn is not None:
-                        cur = conn.cursor()
-                        text_col = f"text_{lang_clean}"
-                        rows = []
-                        seen_qt_ids: Set[str] = set()
-                        for like_pat, _ in phrases:
-                            cur.execute(
-                                f"""
-                                SELECT q.id, q.title_{lang_clean}, q.title_en, qt.{text_col}, qt.text_en,
-                                       qt.npc_id, qt.id, qt.text_type,
-                                       n.name_de, n.name_en, n.name_fr, n.name_es
-                                FROM Quest_Texts qt
-                                JOIN Quests q ON q.id = qt.quest_id
-                                LEFT JOIN NPCs n ON qt.npc_id = n.id
-                                WHERE qt.text_type IN ('bestower', 'dialog', 'description')
-                                  AND qt.{text_col} LIKE ?
-                                LIMIT 15
-                                """,
-                                (f"%{like_pat}%",),
-                            )
-                            for r in cur.fetchall():
-                                if r[6] not in seen_qt_ids:
-                                    seen_qt_ids.add(r[6])
-                                    rows.append(r)
-
-                        norm_ocr_head = normalize_text_for_matching(dialog_text)[:100]
-                        best_q = None
-                        best_sim = 0.0
-                        for qid, q_title, q_title_en, q_text, q_text_en, q_npc_id, q_text_id, q_type, n_de, n_en, n_fr, n_es in rows:
-                            cand_text = q_text or q_text_en or ""
-                            clean_db = re.sub(r"\$\{[^}]*\}", "", cand_text)
-                            norm_db_full = normalize_text_for_matching(clean_db)
-                            norm_db_head = norm_db_full[:100]
-                            if not norm_ocr_head or not norm_db_head:
-                                continue
-                            has_exact_opening = any(p_norm and p_norm in norm_db_full[: max(220, len(p_norm) + 120)] for _, p_norm in phrases)
-                            sim = SequenceMatcher(None, norm_ocr_head, norm_db_head).ratio()
-                            if (has_exact_opening or sim >= 0.78) and sim > best_sim:
-                                best_sim = sim
-                                raw_t = q_title or q_title_en
-                                pname = self._extract_player_name_from_ocr(cand_text, dialog_text)
-                                matched_text = self._format_player_placeholders(
-                                    cand_text, lang_clean, player_name=pname, player_info=player_info
-                                )
-                                best_q = (qid, raw_t, matched_text, q_npc_id, q_text_id)
-                        if best_q:
-                            return best_q
-            except Exception as e:
-                print(f"[LotroScreenReader] Dialogue fallback error: {e}", file=sys.stderr)
-
         if not candidate_matches:
-            return None, None, None, None, None
+            return self._match_dialogue_opening(dialog_text, lang_clean, player_info)
 
         # 5. Resolve quest text for candidate_matches
         try:
@@ -1363,6 +1423,8 @@ class LotroScreenReader:
             cur = conn.cursor()
             text_col = f"text_{lang_clean}"
 
+            ranked = []
+            norm_target = normalize_text_for_matching(target_npc)
             for qid, raw_t in candidate_matches:
                 cur.execute(
                     f"""
@@ -1376,46 +1438,36 @@ class LotroScreenReader:
                     (qid,),
                 )
                 rows = cur.fetchall()
-                if not rows:
-                    continue
+                for row in rows:
+                    text = row[3] or row[4]
+                    if not text:
+                        continue
+                    score = self._score_dialogue_match(
+                        dialog_text, text, target_npc=target_npc,
+                        candidate_npc_names=row[5:9], text_type=row[1],
+                    ) if dialog_text else 0
+                    names = [normalize_text_for_matching(n) for n in row[5:9] if n]
+                    target = bool(norm_target and any(n and (norm_target in n or n in norm_target) for n in names))
+                    priority = {"bestower": 3, "dialog": 2, "description": 1}[row[1]]
+                    ranked.append((score, target, priority, qid, raw_t, row))
 
-                # 5a. Authoritative: Match against OCR dialogue text from the active window
-                if dialog_text and dialog_text.strip():
-                    best_row = None
-                    best_score = -1.0
-                    for r in rows:
-                        sc = self._score_dialogue_match(
-                            dialog_text,
-                            r[3] or r[4],
-                            target_npc=target_npc,
-                            candidate_npc_names=(r[5], r[6], r[7], r[8]),
-                            text_type=r[1],
-                        )
-                        if sc > best_score:
-                            best_score = sc
-                            best_row = r
-
-                    if best_row and best_score >= 0.35:
-                        cand_raw_text = best_row[3] or best_row[4]
-                        extracted_pname = self._extract_player_name_from_ocr(cand_raw_text, dialog_text)
-                        matched_text = self._format_player_placeholders(cand_raw_text, lang_clean, player_name=extracted_pname, player_info=player_info)
-                        return qid, raw_t, matched_text, best_row[2], best_row[0]
-
-                # 5b. Fallback: Prefer row matching target_npc if known
-                if target_npc:
-                    norm_target = normalize_text_for_matching(target_npc)
-                    for r in rows:
-                        cand_norms = [normalize_text_for_matching(n) for n in (r[5], r[6], r[7], r[8]) if n]
-                        if any(norm_target in cn or cn in norm_target for cn in cand_norms):
-                            matched_text = self._format_player_placeholders(r[3] or r[4], lang_clean, player_info=player_info)
-                            return qid, raw_t, matched_text, r[2], r[0]
-
-                # 5c. Fallback: Priority by text_type (bestower -> dialog -> description)
-                type_priority = {"bestower": 1, "dialog": 2, "description": 3}
-                sorted_rows = sorted(rows, key=lambda r: type_priority.get(r[1], 99))
-                top_row = sorted_rows[0]
-                matched_text = self._format_player_placeholders(top_row[3] or top_row[4], lang_clean, player_info=player_info)
-                return qid, raw_t, matched_text, top_row[2], top_row[0]
+            if ranked:
+                # Compare ALL quests before applying any NPC or text-type fallback.
+                match = max(ranked, key=lambda x: x[:3])
+                if match[0] < 0.35:
+                    # An unrelated HUD title can look exact. Prefer a verified
+                    # dialogue match before guessing the stage from the title.
+                    recovered = self._match_dialogue_opening(dialog_text, lang_clean, player_info)
+                    if recovered[0] is not None:
+                        return recovered
+                    if len(candidate_matches) > 1 and len(dialog_text.strip()) >= 40:
+                        return None, None, None, None, None
+                    match = max(ranked, key=lambda x: x[1:3])
+                _, _, _, qid, raw_t, row = match
+                text = row[3] or row[4]
+                name = self._extract_player_name_from_ocr(text, dialog_text) if dialog_text else ""
+                formatted = self._format_player_placeholders(text, lang_clean, player_name=name, player_info=player_info)
+                return qid, raw_t, formatted, row[2], row[0]
         except Exception as e:
             print(f"[LotroScreenReader] DB lookup error: {e}", file=sys.stderr)
 
@@ -1456,10 +1508,10 @@ class LotroScreenReader:
                     FROM Quest_Texts qt
                     JOIN NPCs n ON qt.npc_id = n.id
                     WHERE qt.quest_id = ? AND (
-                        LOWER(COALESCE(n.name_de, '')) = LOWER(?) OR
-                        LOWER(COALESCE(n.name_en, '')) = LOWER(?) OR
-                        LOWER(COALESCE(n.name_fr, '')) = LOWER(?) OR
-                        LOWER(COALESCE(n.name_es, '')) = LOWER(?)
+                        LOWER(n.name_de) = LOWER(?) OR
+                        LOWER(n.name_en) = LOWER(?) OR
+                        LOWER(n.name_fr) = LOWER(?) OR
+                        LOWER(n.name_es) = LOWER(?)
                     )
                     LIMIT 1
                     """,

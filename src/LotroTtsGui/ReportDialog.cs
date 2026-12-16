@@ -17,6 +17,7 @@ namespace LotroTtsGui
 {
     public sealed class VoiceReportContext
     {
+        public string ScanId { get; set; } = "";
         public string VoiceId { get; set; } = "";
         public string RefAudio { get; set; } = "";
         public string Category { get; set; } = "";
@@ -47,6 +48,7 @@ namespace LotroTtsGui
 
                 var res = new VoiceReportContext
                 {
+                    ScanId = ReadFlexibleId(root, "scan_id"),
                     VoiceId = ReadString(root, "voice_id"),
                     RefAudio = ReadString(root, "ref_audio"),
                     Category = ReadString(root, "category"),
@@ -669,36 +671,27 @@ namespace LotroTtsGui
             return true;
         }
 
+        private byte[]? screenshot;
+
         private bool HasAvailableScreenshot()
         {
             try
             {
-                if (string.IsNullOrWhiteSpace(hostMeta.LastScanScreenshotPath))
-                    return false;
-                var fi = new FileInfo(hostMeta.LastScanScreenshotPath);
-                return fi.Exists && fi.Length > 0 && fi.Length <= 400 * 1024;
+                if (screenshot == null && !string.IsNullOrWhiteSpace(hostMeta.LastScanScreenshotPath))
+                {
+                    // Freeze the attachment when opening the dialog, even if another scan arrives.
+                    byte[] bytes = File.ReadAllBytes(hostMeta.LastScanScreenshotPath);
+                    if (bytes.Length > 0 && bytes.Length <= 400 * 1024) screenshot = bytes;
+                }
+                return screenshot != null;
             }
-            catch
-            {
-                return false;
-            }
+            catch { return false; }
         }
 
         private string GetScreenshotBase64()
         {
-            if (chkIncludeScreenshot.IsChecked != true || !HasAvailableScreenshot())
-                return "";
-            try
-            {
-                byte[] bytes = File.ReadAllBytes(hostMeta.LastScanScreenshotPath);
-                if (bytes.Length == 0 || bytes.Length > 400 * 1024)
-                    return "";
-                return Convert.ToBase64String(bytes);
-            }
-            catch
-            {
-                return "";
-            }
+            return chkIncludeScreenshot.IsChecked == true && screenshot != null
+                ? Convert.ToBase64String(screenshot) : "";
         }
 
         private string GetSanitizedLogExcerpt()

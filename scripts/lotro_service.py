@@ -493,6 +493,13 @@ class LotroPipelineService:
         self._uipi_warned_pids: set[int] = set()
         self._own_token_privileges = _get_own_token_privileges_win32() if sys.platform.startswith("win") else None
 
+        self._preview_condition = threading.Condition()
+        self._pending_preview = None
+        self._scan_id = 0
+        # Keep the CPU inference path free from competing preview work.
+        self._async_preview = device != "cpu"
+        if self._async_preview:
+            threading.Thread(target=self._preview_loop, daemon=True).start()
         self._queue_worker = threading.Thread(target=self._dialogue_worker_loop, daemon=True)
         self._queue_worker.start()
 
@@ -686,6 +693,21 @@ class LotroPipelineService:
         user32 = ctypes.windll.user32
         gdi32 = ctypes.windll.gdi32
 
+        # Win32 handles are pointer-sized, including when Python runs on x64.
+        user32.GetWindowDC.restype = wintypes.HDC
+        user32.GetWindowDC.argtypes = [wintypes.HWND]
+        user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+        user32.PrintWindow.argtypes = [wintypes.HWND, wintypes.HDC, wintypes.UINT]
+        gdi32.CreateCompatibleDC.restype = wintypes.HDC
+        gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
+        gdi32.CreateCompatibleBitmap.restype = wintypes.HBITMAP
+        gdi32.CreateCompatibleBitmap.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int]
+        gdi32.SelectObject.restype = wintypes.HANDLE
+        gdi32.SelectObject.argtypes = [wintypes.HDC, wintypes.HANDLE]
+        gdi32.DeleteObject.argtypes = [wintypes.HANDLE]
+        gdi32.DeleteDC.argtypes = [wintypes.HDC]
+        gdi32.GetDIBits.argtypes = [wintypes.HDC, wintypes.HBITMAP, wintypes.UINT,
+                                    wintypes.UINT, ctypes.c_void_p, ctypes.c_void_p, wintypes.UINT]
         hwnd_dc = user32.GetWindowDC(hwnd)
         if not hwnd_dc:
             return None
@@ -700,9 +722,14 @@ class LotroPipelineService:
             if not bmp:
                 return None
 
-            gdi32.SelectObject(mem_dc, bmp)
+            previous = gdi32.SelectObject(mem_dc, bmp)
+            if not previous:
+                return None
             # PW_RENDERFULLCONTENT (0x00000002) queries DWM for the composed DirectX window surface
-            ok = user32.PrintWindow(hwnd, mem_dc, 2)
+            try:
+                ok = user32.PrintWindow(hwnd, mem_dc, 2)
+            finally:
+                gdi32.SelectObject(mem_dc, previous)
             if not ok:
                 return None
 
@@ -966,8 +993,8 @@ class LotroPipelineService:
         try:
             mtime = config_file.stat().st_mtime
             if mtime != self._live_cfg_mtime:
-                self._live_cfg_mtime = mtime
                 cfg = json.loads(config_file.read_text(encoding="utf-8"))
+                self._live_cfg_mtime = mtime
                 if "queue_mode" in cfg:
                     self.queue_mode = bool(cfg["queue_mode"])
         except Exception:
@@ -1000,7 +1027,16 @@ class LotroPipelineService:
                 break
         return drained
 
-    def _save_last_scan_screenshot(self, screen_img) -> None:
+    def _preview_loop(self):
+        while True:
+            with self._preview_condition:
+                self._preview_condition.wait_for(lambda: self._pending_preview is not None)
+                scan_id, image = self._pending_preview
+                self._pending_preview = None
+            self._save_last_scan_screenshot(image, scan_id)
+            del image
+
+    def _save_last_scan_screenshot(self, screen_img, scan_id) -> None:
         """Saves a downscaled JPEG of the most recent captured game frame for optional in-app bug reports."""
         try:
             from PIL import Image
@@ -1012,7 +1048,12 @@ class LotroPipelineService:
                 arr = screen_img
                 if arr.ndim == 3 and arr.shape[2] == 4:
                     arr = arr[:, :, :3]
-                pil_img = Image.fromarray(arr).convert("RGB")
+                # Resize before conversion to avoid two additional full-resolution buffers.
+                if arr.shape[1] > 1280:
+                    import cv2
+                    height = max(1, round(arr.shape[0] * 1280 / arr.shape[1]))
+                    arr = cv2.resize(arr, (1280, height), interpolation=cv2.INTER_AREA)
+                pil_img = Image.frombytes("RGB", (arr.shape[1], arr.shape[0]), arr.tobytes(), "raw", "BGR")
             else:
                 return
 
@@ -1023,12 +1064,18 @@ class LotroPipelineService:
 
             cache_dir = Path(__file__).resolve().parent.parent / "cache"
             cache_dir.mkdir(parents=True, exist_ok=True)
-            tmp_path = cache_dir / "last_scan.jpg.tmp"
+            tmp_path = cache_dir / f"last_scan.{os.getpid()}.jpg.tmp"
             out_path = cache_dir / "last_scan.jpg"
             pil_img.save(tmp_path, format="JPEG", quality=75, optimize=True)
-            tmp_path.replace(out_path)
-        except Exception:
-            pass
+            with self._preview_condition:
+                if scan_id == self._scan_id:
+                    tmp_path.replace(out_path)
+                    if self.gui_ipc:
+                        print(f"[SCAN_READY]{scan_id}", flush=True)
+                else:
+                    tmp_path.unlink(missing_ok=True)
+        except Exception as exc:
+            logger.debug("Screenshot unavailable: %s", exc)
 
     def _resolve_dialogue_from_capture(
         self,
@@ -1043,12 +1090,24 @@ class LotroPipelineService:
         expected_item_id: Optional[int] = None,
     ) -> Optional[tuple[str, str, str]]:
         """Runs OCR, lotro.db resolution, and optional translation on a captured screenshot."""
-        self._save_last_scan_screenshot(screen_img)
+        if self._is_canceled(expected_gen, expected_epoch, expected_item_id):
+            return None
+        with self._preview_condition:
+            self._scan_id += 1
+            scan_id = self._scan_id
+            if self.gui_ipc:
+                print(f"[SCAN_START]{scan_id}", flush=True)
+            if self._async_preview:
+                self._pending_preview = (scan_id, screen_img)
+                self._preview_condition.notify()
+        if not self._async_preview:
+            self._save_last_scan_screenshot(screen_img, scan_id)
         ocr_lang = active_client_lang.upper()
         logger.info(f"Scanning screen for quest / instance dialog (OCR lang: {ocr_lang})...")
         with self._ocr_lock:
             if self._is_canceled(expected_gen, expected_epoch, expected_item_id):
                 return None
+            scan_start = time.monotonic()
             scan_result = self.screen_reader.scan_screen_with_cache(
                 screen_img, target_npc=target_name, lang=ocr_lang, player_info=player_info
             )
@@ -1058,17 +1117,18 @@ class LotroPipelineService:
 
         window_type = scan_result.get("window_type", "unknown")
         title = scan_result.get("title", "")
-        final_text = scan_result.get("final_text", "").strip()
+        final_text = (scan_result.get("db_text") or scan_result.get("final_text") or "").strip()
 
         if not final_text:
             logger.warning("No dialog or quest text detected in window! (Ensure quest parchment is open and visible on screen)")
             return None
 
-        logger.info(f"Window: [{window_type.upper()}] '{title}'")
+        logger.info("Window: [%s] %r (OCR + lookup %.0f ms)", window_type.upper(), title, (time.monotonic() - scan_start) * 1000)
         if scan_result.get("db_text"):
-            logger.info(f"Full un-truncated quest text matched from lotro.db ({ocr_lang})!")
+            logger.info("Using full lotro.db text (%s, quest %s, text %s).", ocr_lang,
+                        scan_result.get("quest_id"), scan_result.get("quest_text_id"))
         else:
-            logger.info("Using OCR-extracted text from window.")
+            logger.warning("No verified DB match. Reading visible OCR text only (%d chars).", len(final_text))
 
         # Resolve speaker target: DB NPC ID > explicit in-game target > fallback narrator
         matched_npc_id = scan_result.get("npc_id")
@@ -1124,6 +1184,7 @@ class LotroPipelineService:
             return None
 
         dialogue_ctx = {
+            "scan_id": scan_id,
             "window_type": window_type,
             "quest_title": title or None,
             "quest_id": matched_qid,
@@ -1147,6 +1208,7 @@ class LotroPipelineService:
         expected_gen: Optional[int] = None,
         expected_epoch: Optional[int] = None,
         expected_item_id: Optional[int] = None,
+        triggered_at: Optional[float] = None,
     ):
         """Speaks resolved dialogue text cleanly unless canceled before start."""
         if self._is_canceled(expected_gen, expected_epoch, expected_item_id):
@@ -1158,6 +1220,8 @@ class LotroPipelineService:
             with self._lock:
                 extra_meta = meta_map.get((final_text, speaker_target, active_tts_lang))
         with self._lock:
+            owner = object()
+            self._speech_owner = owner
             self._is_speaking = True
         try:
             if self.narrator_mode:
@@ -1171,10 +1235,15 @@ class LotroPipelineService:
             speak_kwargs: Dict[str, Any] = {"lang": active_tts_lang, "wait": True}
             if getattr(self, "gui_ipc", False) and extra_meta:
                 speak_kwargs["extra_meta"] = extra_meta
-            self.speaker.speak(final_text, speaker_target, **speak_kwargs)
+            self.speaker.speak(
+                final_text, speaker_target, triggered_at=triggered_at,
+                canceled=lambda: self._is_canceled(expected_gen, expected_epoch, expected_item_id),
+                **speak_kwargs,
+            )
         finally:
             with self._lock:
-                self._is_speaking = False
+                if self._speech_owner is owner:
+                    self._is_speaking = False
 
     def _dialogue_worker_loop(self):
         """Sequentially processes queued screenshot/replay jobs in FIFO order for Queue Mode."""
@@ -1196,11 +1265,12 @@ class LotroPipelineService:
                         self._current_worker_item_id = item_id
 
                     if job_type == "ocr_job":
-                        _, _, screen_img, active_client_lang, active_tts_lang, target_name, explicit_target, p_info = item
                         with self._lock:
                             if item_epoch != self._queue_epoch or self._skipped_worker_item_id == item_id:
                                 continue
                             self._is_scanning = True
+                        _, _, screen_img, active_client_lang, active_tts_lang, target_name, explicit_target, p_info, triggered_at = item
+                        item = None
                         resolved = None
                         try:
                             resolved = self._resolve_dialogue_from_capture(
@@ -1226,6 +1296,7 @@ class LotroPipelineService:
                                 final_text,
                                 speaker_target,
                                 out_lang,
+                                triggered_at=triggered_at,
                                 expected_epoch=item_epoch,
                                 expected_item_id=item_id,
                             )
@@ -1242,6 +1313,7 @@ class LotroPipelineService:
                     with self._lock:
                         if item_id is not None and self._current_worker_item_id == item_id:
                             self._current_worker_item_id = None
+                    item = None
                     self._dialogue_queue.task_done()
             except Exception as e:
                 logger.error(f"Error processing queued dialogue: {e}")
@@ -1253,6 +1325,9 @@ class LotroPipelineService:
         Captures the LOTRO screen immediately on trigger (~20-40ms), then either queues
         the capture (Queue Mode) or interrupts and speaks immediately (Interrupt Mode).
         """
+        triggered_at = time.monotonic()
+        with self._lock:
+            capture_epoch = self._queue_epoch
         if player_info is None:
             player_info = self.player_info
         self._refresh_live_config()
@@ -1275,6 +1350,8 @@ class LotroPipelineService:
                 logger.debug("Trigger arrived within 120ms debounce window; skipping duplicate.")
                 return
             self._last_trigger_ts = now
+            if self._is_canceled(expected_epoch=capture_epoch):
+                return
 
             logger.info(
                 f"Trigger activated -> Client Lang: {active_client_lang.upper()} | "
@@ -1283,29 +1360,28 @@ class LotroPipelineService:
             try:
                 logger.info("Capturing screen...")
                 screen_img = self.capture_screen()
+                logger.debug("[PERF] Capture %.0f ms", (time.monotonic() - now) * 1000)
             except Exception as e:
                 logger.error(f"Screen capture failed: {e}")
                 return
 
         if is_queue_mode:
             with self._lock:
-                my_epoch = self._queue_epoch
-                busy = self._is_scanning or self._is_speaking or (self.speaker and self.speaker.is_speaking()) or not self._dialogue_queue.empty()
-            try:
-                self._dialogue_queue.put_nowait(
-                    ("ocr_job", my_epoch, screen_img, active_client_lang, active_tts_lang, target_name, explicit_target, player_info)
-                )
-                if busy:
-                    logger.info(
-                        f"Dialogue screenshot captured and queued ({self._dialogue_queue.qsize()} pending in queue)."
-                    )
-            except queue.Full:
-                del screen_img
-                logger.warning("Dialogue queue is full (10 items) — wait for playback or press Pause to clear.")
+                if capture_epoch != self._queue_epoch:
+                    return
+                try:
+                    self._dialogue_queue.put_nowait((
+                        "ocr_job", capture_epoch, screen_img, active_client_lang,
+                        active_tts_lang, target_name, explicit_target, player_info, triggered_at,
+                    ))
+                except queue.Full:
+                    logger.warning("Dialogue queue is full (10 items) - wait for playback or press Pause to clear.")
             return
 
-        # Standard Interrupt Mode: cancel any active/queued items and run immediately
+        # Stop/replay may have invalidated this frame while the OS was capturing.
         with self._lock:
+            if capture_epoch != self._queue_epoch:
+                return
             self._trigger_gen += 1
             my_gen = self._trigger_gen
             self._queue_epoch += 1
@@ -1343,7 +1419,7 @@ class LotroPipelineService:
                 return
             self._last_dialogue = (final_text, speaker_target, out_lang)
 
-        self._speak_resolved_dialogue(final_text, speaker_target, out_lang, expected_gen=my_gen)
+        self._speak_resolved_dialogue(final_text, speaker_target, out_lang, expected_gen=my_gen, triggered_at=triggered_at)
 
     def replay_last(self):
         """Replays the last spoken dialogue (from cache if available)."""
@@ -1357,20 +1433,19 @@ class LotroPipelineService:
         final_text, speaker_target, out_lang = last
         if self.queue_mode:
             with self._lock:
-                my_epoch = self._queue_epoch
-                busy = self._is_scanning or self._is_speaking or (self.speaker and self.speaker.is_speaking()) or not self._dialogue_queue.empty()
-            try:
-                self._dialogue_queue.put_nowait(("replay_job", my_epoch, final_text, speaker_target, out_lang))
-                msg = f"Replaying last dialogue for '{speaker_target}' (queued)..." if busy else f"Replaying last dialogue for '{speaker_target}'..."
-                logger.info(msg)
-            except queue.Full:
-                logger.warning("Dialogue queue is full (10 items) — cannot queue replay right now.")
+                try:
+                    self._dialogue_queue.put_nowait((
+                        "replay_job", self._queue_epoch, final_text, speaker_target, out_lang,
+                    ))
+                except queue.Full:
+                    logger.warning("Dialogue queue is full (10 items) - cannot queue replay right now.")
             return
 
         with self._lock:
             self._trigger_gen += 1
             my_gen = self._trigger_gen
             self._queue_epoch += 1
+            self._is_scanning = False
             self._drain_dialogue_queue()
         if self.speaker:
             self.speaker.stop()
@@ -1843,7 +1918,7 @@ def load_or_prompt_config(base_dir: Path, force_prompt: bool = False) -> tuple[s
 
     # Save atomically to config.json so an empty 0 KB file can never be left behind
     try:
-        payload = json.dumps({"version": "v2.0-rc7", "game_lang": game_lang, "tts_lang": tts_lang}, indent=2) + "\n"
+        payload = json.dumps({"version": "v2.0-rc8", "game_lang": game_lang, "tts_lang": tts_lang}, indent=2) + "\n"
         tmp_file = config_file.with_suffix(".json.tmp")
         tmp_file.write_text(payload, encoding="utf-8")
         os.replace(str(tmp_file), str(config_file))

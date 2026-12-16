@@ -23,7 +23,8 @@ namespace LotroTtsGui
 {
     public class MainWindow : Window
     {
-        public const string AppVersion = "v2.0-rc7";
+        private const int RequiredQuestSchema = 3;
+        public const string AppVersion = "v2.0-rc8";
 
         private readonly string baseDir;
         private string pythonExe;
@@ -49,7 +50,6 @@ namespace LotroTtsGui
         private TextBlock lblVolumeTitle = null!;
         private volatile int currentVolume = 80;
         private CancellationTokenSource? volumeDebounceCts;
-        private CancellationTokenSource? serviceVolumeWatcherCts;
         private Slider sliderSpeed = null!;
         private TextBlock lblSpeedTitle = null!;
         private volatile int currentSpeed = 100;
@@ -97,13 +97,15 @@ namespace LotroTtsGui
             public bool UpdateRecommended { get; set; }
             public int SizeMb { get; set; }
             public int? SchemaVersion { get; set; }
-            public int RequiredSchemaVersion { get; set; } = 1;
+            public int RequiredSchemaVersion { get; set; } = RequiredQuestSchema;
             public string BuiltAppVersion { get; set; } = "";
             public string BuiltAtUtc { get; set; } = "";
             public string Reason { get; set; } = "";
         }
 
         private DatabaseStatusInfo? latestDbStatus = null;
+        private string currentScanId = "";
+        private bool previewReady;
         private VoiceReportContext? lastVoiceReportContext = null;
         private string savedReportEndpoint = "";
 
@@ -425,8 +427,6 @@ namespace LotroTtsGui
                             await Task.Delay(120, token);
                             if (token.IsCancellationRequested) return;
                             Dispatcher.UIThread.Post(SaveConfig);
-                            int targetPid = (activeProcess != null && !activeProcess.HasExited) ? activeProcess.Id : -1;
-                            ProcessVolumeManager.SetProcessVolume(targetPid, v);
                         }
                         catch (OperationCanceledException) { }
                         finally
@@ -1376,7 +1376,13 @@ namespace LotroTtsGui
                     data["report_endpoint"] = savedReportEndpoint;
                 }
                 string json = JsonSerializer.Serialize(data, new JsonSerializerOptions { WriteIndented = true });
-                File.WriteAllText(configPath, json, new UTF8Encoding(false));
+                var temp = configPath + "." + Environment.ProcessId + ".tmp";
+                try
+                {
+                    File.WriteAllText(temp, json, new UTF8Encoding(false));
+                    File.Move(temp, configPath, overwrite: true);
+                }
+                finally { File.Delete(temp); }
             }
             catch { }
         }
@@ -1582,6 +1588,7 @@ namespace LotroTtsGui
             int sizeMb = fileExists ? (int)(new FileInfo(dbFile).Length / (1024 * 1024)) : 0;
             int headerUserVersion = ready ? ReadSqliteUserVersion(dbFile) : -1;
             bool isLegacyHeader = ready && headerUserVersion == 0;
+            bool schemaChanged = ready && headerUserVersion > 0 && headerUserVersion != RequiredQuestSchema;
             bool sourcesNewer = ready && AreDatabaseSourcesNewer(dbFile);
 
             string fallbackStatus = !ready ? "missing" : (isLegacyHeader ? "legacy" : (sourcesNewer ? "sources_updated" : "ready"));
@@ -1597,12 +1604,12 @@ namespace LotroTtsGui
                 Exists = fileExists,
                 Ready = ready,
                 SizeMb = sizeMb,
-                Status = fallbackStatus,
-                NeedsRebuild = !ready,
-                UpdateRecommended = !ready || isLegacyHeader || sourcesNewer,
+                Status = schemaChanged ? "schema_outdated" : fallbackStatus,
+                NeedsRebuild = !ready || schemaChanged,
+                UpdateRecommended = !ready || schemaChanged || isLegacyHeader || sourcesNewer,
                 SchemaVersion = headerUserVersion >= 0 ? headerUserVersion : null,
                 BuiltAppVersion = fallbackBuilt,
-                Reason = fallbackReason
+                Reason = schemaChanged ? $"Quest database requires schema v{RequiredQuestSchema}." : fallbackReason
             };
 
             string genScript = Path.Combine(baseDir, "scripts", "generate_db.py");
@@ -1657,7 +1664,7 @@ namespace LotroTtsGui
                     UpdateRecommended = r.TryGetProperty("update_recommended", out var ur) && ur.ValueKind == JsonValueKind.True,
                     SizeMb = r.TryGetProperty("size_mb", out var sz) && sz.TryGetInt32(out int mb) ? mb : fallback.SizeMb,
                     SchemaVersion = r.TryGetProperty("schema_version", out var sv) && sv.TryGetInt32(out int sVer) ? sVer : null,
-                    RequiredSchemaVersion = r.TryGetProperty("required_schema_version", out var rsv) && rsv.TryGetInt32(out int rVer) ? rVer : 1,
+                    RequiredSchemaVersion = r.TryGetProperty("required_schema_version", out var rsv) && rsv.TryGetInt32(out int rVer) ? rVer : RequiredQuestSchema,
                     BuiltAppVersion = r.TryGetProperty("built_app_version", out var bv) ? (bv.GetString() ?? "") : "",
                     BuiltAtUtc = r.TryGetProperty("built_at_utc", out var ba) ? (ba.GetString() ?? "") : "",
                     Reason = r.TryGetProperty("reason", out var re) ? (re.GetString() ?? "") : ""
@@ -1959,7 +1966,7 @@ namespace LotroTtsGui
                 await dlg.ShowDialog(this);
                 if (string.IsNullOrEmpty(dlg.SelectedMode)) return;
 
-                RunSequentialTasksAndStartService(dlg.SelectedMode, !IsDatabaseReady());
+                RunSequentialTasksAndStartService(dlg.SelectedMode, !IsDatabaseReady() || latestDbStatus?.NeedsRebuild == true);
                 return;
             }
 
@@ -2087,27 +2094,7 @@ namespace LotroTtsGui
                 p.Start();
                 p.BeginOutputReadLine();
                 p.BeginErrorReadLine();
-                using var watcherCts = new CancellationTokenSource();
-                var token = watcherCts.Token;
-                int pid = p.Id;
-
-                if (OperatingSystem.IsWindows())
-                {
-                    ThreadPool.QueueUserWorkItem(_ =>
-                    {
-                        while (!token.IsCancellationRequested)
-                        {
-                            try
-                            {
-                                ProcessVolumeManager.SetProcessVolume(pid, currentVolume);
-                            }
-                            catch { }
-                            try { Task.Delay(200, token).Wait(); } catch { break; }
-                        }
-                    });
-                }
                 p.WaitForExit();
-                watcherCts.Cancel();
                 return p.ExitCode;
             }
             catch (Exception ex)
@@ -2338,6 +2325,20 @@ namespace LotroTtsGui
                 HandleAudioDuckSignal(false);
                 return true;
             }
+            if (trimmed.StartsWith("[SCAN_START]") || trimmed.StartsWith("[SCAN_READY]"))
+            {
+                var id = trimmed[(trimmed.IndexOf(']') + 1)..];
+                Dispatcher.UIThread.Post(() =>
+                {
+                    if (trimmed.StartsWith("[SCAN_START]"))
+                    {
+                        currentScanId = id;
+                        previewReady = false;
+                    }
+                    else if (currentScanId == id) previewReady = true;
+                });
+                return true;
+            }
             const string voiceMetaPrefix = "[VOICE_META]";
             if (trimmed.StartsWith(voiceMetaPrefix, StringComparison.Ordinal))
             {
@@ -2388,10 +2389,10 @@ namespace LotroTtsGui
                 NarratorMode = chkNarratorMode?.IsChecked ?? false,
                 ReportEndpointOverride = savedReportEndpoint,
                 RecentLogExcerpt = logExcerpt,
-                LastScanScreenshotPath = Path.Combine(baseDir, "cache", "last_scan.jpg")
+                LastScanScreenshotPath = previewReady ? Path.Combine(baseDir, "cache", "last_scan.jpg") : ""
             };
 
-            var dlg = new ReportDialog(lastVoiceReportContext, hostMeta);
+            var dlg = new ReportDialog(lastVoiceReportContext?.ScanId == currentScanId ? lastVoiceReportContext : null, hostMeta);
             await dlg.ShowDialog(this);
             if (!string.IsNullOrWhiteSpace(dlg.SubmittedIssueUrl))
             {
@@ -2532,8 +2533,6 @@ namespace LotroTtsGui
                 };
                 activeProcess.Exited += (s, ev) =>
                 {
-                    serviceVolumeWatcherCts?.Cancel();
-                    serviceVolumeWatcherCts = null;
                     RestoreAudioDuckImmediate();
                     string? detectedMissing = missingModuleLine;
                     Dispatcher.UIThread.Post(async () =>
@@ -2563,25 +2562,11 @@ namespace LotroTtsGui
                     });
                 };
 
+                currentScanId = "";
+                previewReady = false;
                 activeProcess.Start();
                 activeProcess.BeginOutputReadLine();
                 activeProcess.BeginErrorReadLine();
-
-                serviceVolumeWatcherCts?.Cancel();
-                serviceVolumeWatcherCts = new CancellationTokenSource();
-                var token = serviceVolumeWatcherCts.Token;
-                int svcPid = activeProcess.Id;
-                if (OperatingSystem.IsWindows())
-                {
-                    ThreadPool.QueueUserWorkItem(_ =>
-                    {
-                        while (!token.IsCancellationRequested && activeProcess != null && !activeProcess.HasExited)
-                        {
-                            ProcessVolumeManager.SetProcessVolume(svcPid, currentVolume);
-                            try { Task.Delay(250, token).Wait(); } catch { break; }
-                        }
-                    });
-                }
 
                 isServiceRunning = true;
                 btnStartStop.Content = "STOP LOTRO-TTS";
@@ -2599,8 +2584,6 @@ namespace LotroTtsGui
         {
             try
             {
-                serviceVolumeWatcherCts?.Cancel();
-                serviceVolumeWatcherCts = null;
                 RestoreAudioDuckImmediate();
                 if (activeProcess != null && !activeProcess.HasExited)
                 {

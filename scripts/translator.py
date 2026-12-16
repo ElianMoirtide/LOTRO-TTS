@@ -7,6 +7,7 @@ using HuggingFace MarianMT (Helsinki-NLP/opus-mt-en-*).
 
 import hashlib
 import logging
+import re
 import os
 import sqlite3
 import warnings
@@ -186,6 +187,35 @@ class LotroTranslator:
         logger.info(f"Translation model '{model_id}' ready.")
         return model, tokenizer
 
+    @staticmethod
+    def _translate_pass(text, model, tokenizer, device):
+        """Keep short inputs intact. Split oversized inputs without discarding tokens."""
+        import torch
+        limit = min(int(getattr(model.config, "max_position_embeddings", 512)),
+                    int(getattr(tokenizer, "model_max_length", 512)))
+        def translate_part(part):
+            if not part.strip():
+                return ""
+            inputs = tokenizer(part, return_tensors="pt", padding=True, truncation=False,
+                               verbose=False)
+            if inputs["input_ids"].shape[-1] <= limit:
+                if device == "cuda":
+                    inputs = {k: v.to("cuda") for k, v in inputs.items()}
+                with torch.inference_mode():
+                    tokens = model.generate(**inputs, max_length=limit)[0]
+                if len(tokens) < limit and int(tokens[-1]) == tokenizer.eos_token_id:
+                    return tokenizer.decode(tokens, skip_special_tokens=True).strip()
+            if len(part) < 2:
+                raise ValueError("Translation did not complete")
+            mid = len(part) // 2
+            for pattern, separator in ((r"\n\s*\n", "\n\n"), (r"(?<=[.!?])\s+", " "), (r"\s+", " ")):
+                cuts = [m for m in re.finditer(pattern, part) if mid // 2 < m.start() < len(part) - mid // 2]
+                if cuts:
+                    cut = min(cuts, key=lambda m: abs(m.start() - mid))
+                    return translate_part(part[:cut.start()]) + separator + translate_part(part[cut.end():])
+            return translate_part(part[:mid]) + translate_part(part[mid:])
+        return translate_part(text)
+
     def translate(self, text: str, src_lang: str = "en", target_lang: str = "it") -> str:
         """
         Translates text from src_lang to target_lang.
@@ -207,7 +237,9 @@ class LotroTranslator:
         if not chain:
             raise ValueError(f"No translation model configured for '{src_lang}' -> '{target_lang}'.")
 
-        source_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        # Reuse cached short translations. Older long entries could be truncated.
+        cache_text = text if len(text) < 400 else "complete-v2:" + text
+        source_hash = hashlib.sha256(cache_text.encode("utf-8")).hexdigest()
 
         # 1. Check SQLite Cache
         conn = sqlite3.connect(str(self.cache_db_path))
@@ -233,13 +265,7 @@ class LotroTranslator:
                     logger.info(f"Translating text step {idx + 1}/{len(chain)} ({pair_key}) via MarianMT...")
 
                 model, tokenizer = self._get_model_and_tokenizer(pair_key)
-                inputs = tokenizer(current_text, return_tensors="pt", padding=True, truncation=True)
-                if device == "cuda":
-                    inputs = {k: v.to("cuda") for k, v in inputs.items()}
-
-                with torch.inference_mode():
-                    translated_tokens = model.generate(**inputs, max_length=1024)
-                current_text = tokenizer.decode(translated_tokens[0], skip_special_tokens=True).strip()
+                current_text = self._translate_pass(current_text, model, tokenizer, device)
 
             translated_text = current_text
 

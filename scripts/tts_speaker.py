@@ -66,8 +66,9 @@ except ImportError:
     print("Error: omnivoice is not installed. Please install it in the python environment.")
     sys.exit(1)
 
-# Version tag included in audio cache keys so outdated cached clips are invalidated
+# Voice prompts are reusable across changes to the waveform trimming rules.
 SPEAKER_ENGINE_VERSION = "v7"
+WAV_CACHE_VERSION = "v9"
 
 
 def _norm_npc_key(name: str | None) -> str:
@@ -216,13 +217,20 @@ def _normalize_dialogue_for_tts(text: str, lang: str = "de") -> str:
     s = _strip_lotro_markup(text)
     if not s:
         return ""
-    s = re.sub(r"\s*\.{3,}\s*", "... ", s)
+    s = re.sub(r"[ \t]*\.{3,}[ \t]*", "... ", s)
     s = _GREETING_EXCLAIM_RE.sub(r"\1\2,", s)
     l = (lang or "de").lower().strip()
     if l in ("de", "en", "fr", "es"):
         s = re.sub(r"(?<![\d.,])(\d{1,6})(?![\d.,])", lambda m: _int_to_words(int(m.group(1)), l), s)
     s = re.sub(r"[ \t]+", " ", s)
-    return re.sub(r" *\n *", "\n", s).strip()
+    s = re.sub(r" *\n *", "\n", s).strip()
+    # A single quotation can span many paragraphs. Otherwise OmniVoice
+    # receives a dangling apostrophe on the first and last sentence. Keep
+    # internal quotes for voice switching and apostrophes in contractions.
+    if (len(s) > 2 and s[0] in _QUOTE_PAIRS and _is_valid_closer(s, len(s) - 1, s[0])
+            and not any(_is_valid_closer(s, i, s[0]) for i in range(1, len(s) - 1))):
+        return s[1:-1].strip()
+    return s
 
 
 _QUOTE_PAIRS = {
@@ -288,6 +296,7 @@ def _split_narration_segments(text: str) -> list[tuple[str, bool]]:
         return []
 
     segments: list[tuple[str, bool]] = []
+    breaks = set()
 
     def emit(seg: str, narr: bool):
         seg = _clean_segment(seg)
@@ -296,6 +305,8 @@ def _split_narration_segments(text: str) -> list[tuple[str, bool]]:
 
     carry_opener = ""
     for para in [p.strip() for p in s.split("\n") if p.strip()]:
+        if segments:
+            breaks.add(len(segments))
         n = len(para)
         i = 0
         narr_start = 0      # start of pending narration text (emitted lazily)
@@ -362,12 +373,14 @@ def _split_narration_segments(text: str) -> list[tuple[str, bool]]:
         return []
 
     merged: list[tuple[str, bool]] = []
-    for seg, narr in segments:
+    for idx, (seg, narr) in enumerate(segments):
+        if idx in breaks and merged:
+            merged[-1] = (merged[-1][0] + "\n\n", merged[-1][1])
         seg = seg.strip(_ALL_QUOTES + " ") if not narr else seg
         if not seg or not re.search(r"\w", seg):
             continue
         if merged and merged[-1][1] == narr:
-            merged[-1] = (f"{merged[-1][0]} {seg}".strip(), narr)
+            merged[-1] = (merged[-1][0] + ("" if idx in breaks else " ") + seg, narr)
         else:
             merged.append((seg, narr))
     return merged if len({nr for _, nr in merged}) > 1 else []
@@ -385,6 +398,9 @@ class WarmAudioPlayer:
         self.queue = queue.Queue()
         self.stream = None
         self._active = False
+        self.gain = 1.0
+        self.cancel = None
+        self.first_block_at = None
         self._current_chunk = None
         self._current_offset = 0
         self._lock = threading.Lock()
@@ -413,12 +429,16 @@ class WarmAudioPlayer:
                     except Exception:
                         break
 
+                if self.first_block_at is None:
+                    self.first_block_at = time.monotonic()
                 chunk = self._current_chunk
                 offset = self._current_offset
                 needed = frames - written
                 avail = len(chunk) - offset
                 take = min(needed, avail)
                 outdata[written:written + take, 0] = chunk[offset:offset + take]
+                if self.gain < 0.999:
+                    outdata[written:written + take, 0] *= self.gain
                 written += take
                 offset += take
                 if offset >= len(chunk):
@@ -431,9 +451,11 @@ class WarmAudioPlayer:
         data = np.asarray(data, dtype=np.float32)
         if data.ndim > 1:
             data = data.mean(axis=1)
-        if vol_scale < 0.999:
-            data = np.clip(data * vol_scale, -1.0, 1.0)
-        self.queue.put(data)
+        with self._lock:
+            if self.cancel is not None and self.cancel.is_set():
+                return
+            self.gain = vol_scale
+            self.queue.put(data)
 
     def stop(self):
         with self._lock:
@@ -614,6 +636,10 @@ class LotroSpeaker:
         # Thread synchronization & playback control
         self._synthesis_lock = threading.Lock()
         self._active_stop_event = threading.Event()
+        self._turn_lock = threading.Lock()
+        self._speech_settings = None
+        self._next_volume_poll = 0.0
+        self._triggered_at = None
         self._is_speaking_event = threading.Event()
         self.emit_duck_events = bool(emit_duck_events)
         self._duck_active = False
@@ -1120,8 +1146,8 @@ class LotroSpeaker:
         Trims leading/trailing silence and breath tails using 10ms RMS-frame energy detection
         so inter-sentence pauses stay consistent (no 1.5-2s dead-air/inhale tails), while
         preserving 45ms lead / 110ms trail for natural consonant/vowel decay.
-        Also strips isolated <=350ms pre-speech onset artifacts (e.g. stray syllables/breaths)
-        followed by >=130ms silence before main speech.
+        Only discard very short isolated clicks. A quiet word such as "Ich"
+        can be followed by a pause even within a sentence.
         """
         if hasattr(audio_tensor, "detach"):
             wav = audio_tensor.squeeze().detach().cpu().numpy().astype(np.float32)
@@ -1146,10 +1172,9 @@ class LotroSpeaker:
             first_f = int(speech_frames[0])
             last_f = int(speech_frames[-1])
 
-            # Strip quiet isolated pre-speech onset artifacts (<=200ms, low peak) followed by >=130ms silence valley
-            # while never stripping real loud opening words like "Nun," / "Ja," / "Ach,"
+            # At most 40 ms of low-level noise before a 130 ms silence.
             if (last_f - first_f) > 45:
-                scan_limit = min(last_f, first_f + 85)
+                scan_limit = min(last_f, first_f + 17)
                 run = 0
                 gap_start = None
                 for f_i in range(first_f, scan_limit):
@@ -1157,27 +1182,28 @@ class LotroSpeaker:
                         if run == 0:
                             gap_start = f_i
                         run += 1
-                        if run >= 13 and gap_start is not None and (gap_start - first_f) <= 20:
+                        if run >= 13 and gap_start is not None and (gap_start - first_f) <= 4:
                             pre_slice = wav[first_f * hop : max(first_f + 1, gap_start) * hop]
                             pre_peak = float(np.max(np.abs(pre_slice))) if pre_slice.size > 0 else 1.0
                             post_speech = np.where(rms[f_i : last_f + 1] > 0.008)[0]
-                            if pre_peak < 0.22 and post_speech.size >= 15:
+                            if pre_peak < 0.08 and post_speech.size >= 15:
                                 first_f = f_i + int(post_speech[0])
                             break
                     else:
                         run = 0
                         gap_start = None
 
-            # Expand slightly outward for soft consonant/vowel decay (>0.0035 RMS, max 60ms)
-            exp_lead = first_f
-            while exp_lead > 0 and (first_f - exp_lead) < 6 and rms[exp_lead - 1] > 0.0035:
-                exp_lead -= 1
-            exp_trail = last_f
-            while exp_trail + 1 < n_frames and (exp_trail - last_f) < 6 and rms[exp_trail + 1] > 0.0035:
-                exp_trail += 1
-
-            first_act = exp_lead * hop
-            last_act = min(wav.size, (exp_trail + 1) * hop)
+            # A quiet fricative may precede the vowel. Final stops like the
+            # "t" in "könnt" can be separated from it by a silent interval.
+            lead_start = max(0, first_f - 10)
+            lead = np.flatnonzero(rms[lead_start:first_f] > 0.0025)
+            trail = np.flatnonzero(rms[last_f + 1:last_f + 29] > 0.002)
+            if lead.size:
+                first_f = lead_start + int(lead[0])
+            if trail.size:
+                last_f += 1 + int(trail[-1])
+            first_act = first_f * hop
+            last_act = (last_f + 1) * hop
 
         lead_keep = int(0.045 * sample_rate)
         trail_keep = int(0.110 * sample_rate)
@@ -1188,19 +1214,20 @@ class LotroSpeaker:
         return wav
 
     @staticmethod
-    def _evaluate_chunk_envelope(wav_trimmed: np.ndarray, expected_text: str, sample_rate: int = 24000) -> tuple[bool, float]:
+    def _evaluate_chunk_envelope(wav_trimmed: np.ndarray, expected_text: str, sample_rate: int = 24000,
+                                 *, continuation=False) -> tuple[bool, float, bool]:
         """
         Sub-millisecond CPU envelope sanity check (0 extra VRAM, ~0.2ms runtime).
         Detects empty/collapsed chunks, clipped tails, sustained vowel drones ("hätteeeeee"),
         extreme speaking-rate rush, severe waveform clipping, and unnatural internal silence gaps.
-        Returns (passed, quality_score).
+        Returns (passed, quality_score, clipped_end).
         """
         if wav_trimmed.size < int(0.14 * sample_rate):
-            return False, -100.0
+            return False, -100.0, False
 
         act = np.where(np.abs(wav_trimmed) > 0.005)[0]
         if act.size < int(0.10 * sample_rate):
-            return False, -100.0
+            return False, -100.0, False
 
         a, b = int(act[0]), int(act[-1])
         active_dur = max(0.12, float(b - a) / float(sample_rate))
@@ -1242,9 +1269,12 @@ class LotroSpeaker:
         tlen = len((expected_text or "").strip())
         cps = float(tlen) / active_dur
 
+        # Keep the existing retry threshold on the latency-sensitive first
+        # chunk. Subsequent sentences can retry while playback is underway.
+        clipped_end = tail_rms > (0.018 if continuation else 0.048)
         ok = (
             (not has_vowel_drone)
-            and (tail_rms <= 0.048)
+            and not clipped_end
             and (clip_frac <= 0.035)
             and (max_gap_s <= max_allowed_gap)
         )
@@ -1256,21 +1286,22 @@ class LotroSpeaker:
             - clip_frac * 50.0
             - max(0.0, max_gap_s - 0.9) * 5.0
             - (25.0 if has_vowel_drone else 0.0)
+            - (2.0 if clipped_end else 0.0)
         )
         if tlen >= 24:
             score -= max(0.0, cps - 19.0) * 0.8 + max(0.0, 7.0 - cps) * 0.8
-        return ok, score
+        return ok, score, clipped_end
 
     def _clean_generated_chunk(self, audio_tensor, sample_rate=24000, pretrimmed=False, pause_s: float = 0.26):
         """
         Gentle audio post-processor preserving natural word endings with 45ms lead / 110ms trail,
-        15ms cosine fade-in/out, and a deterministic inter-chunk pause (pause_s).
+        a short de-click ramp and a deterministic inter-chunk pause (pause_s).
         """
         wav = np.asarray(audio_tensor, dtype=np.float32) if pretrimmed else self._trim_raw_chunk(audio_tensor, sample_rate)
         if wav.size == 0:
             return wav
 
-        fade_len = min(int(0.015 * sample_rate), wav.size // 4)
+        fade_len = min(int(0.003 * sample_rate), wav.size // 4)
         if fade_len > 1:
             wav = wav.copy()
             wav[:fade_len] *= np.linspace(0.0, 1.0, fade_len, dtype=np.float32)
@@ -1286,7 +1317,8 @@ class LotroSpeaker:
         return 20, 26
 
     @torch.inference_mode()
-    def _synthesize_chunk(self, text_chunk, voice_id, ref_lang, ref_audio, ref_text, lang, category, num_step=20, is_paragraph_end: bool = False):
+    def _synthesize_chunk(self, text_chunk, voice_id, ref_lang, ref_audio, ref_text, lang, category,
+                          num_step=20, is_paragraph_end: bool = False, *, continuation=False):
         """
         Synthesizes a single sentence/chunk using OmniVoice natural speed prediction with
         balanced diffusion defaults (t_shift=0.10, guidance_scale=2.0), guarded by a sub-ms
@@ -1300,15 +1332,20 @@ class LotroSpeaker:
         ref_chars = max(len((ref_text or "").strip()), 1)
         ref_rate = ref_chars / max(float(ref_dur or 3.0), 0.8)
         base_speed = max(0.82, min(1.18, target_rate / max(ref_rate, 6.0)))
-        eff_speed = max(0.60, min(1.85, base_speed * self._get_speed_factor()))
+        speed = self._speech_settings[0] if self._speech_settings else self._get_speed_factor()
+        # Very fast references hit the lower calibration limit. Give those
+        # follow-up sentences up to ~0.5 s of room for unstressed syllables.
+        # Keep the first synthesis on its original latency budget.
+        if continuation and base_speed == 0.82:
+            base_speed *= max(0.89, len(text_chunk) / (len(text_chunk) + 7))
+        eff_speed = max(0.60, min(1.85, base_speed * speed))
 
         best_trimmed = None
         best_score = -1e9
+        attempt_speed = eff_speed
         for attempt, cur_steps in enumerate((num_step, num_step + 4)):
             if attempt > 0 and self._active_stop_event.is_set():
                 break
-            # Slightly nudge speed on retry so duration prediction breaks out of stuck vowel drones
-            attempt_speed = eff_speed if attempt == 0 else min(1.85, eff_speed * 1.04)
             res = self.model.generate(
                 text=text_chunk,
                 voice_clone_prompt=prompt,
@@ -1323,8 +1360,16 @@ class LotroSpeaker:
                 postprocess_output=False,
             )
             trimmed = self._trim_raw_chunk(res[0], sample_rate=24000)
-            ok, sc = self._evaluate_chunk_envelope(trimmed, text_chunk, sample_rate=24000)
-            if sc > best_score:
+            ok, sc, clipped_end = self._evaluate_chunk_envelope(
+                trimmed, text_chunk, sample_rate=24000, continuation=continuation
+            )
+            # A voiced ending running into the model's frame limit needs
+            # MORE time on retry. Speeding it up can swallow the last syllable.
+            if clipped_end:
+                attempt_speed = max(0.60, eff_speed * 0.92)
+            else:
+                attempt_speed = min(1.85, eff_speed * 1.04)
+            if ok or sc > best_score:
                 best_score = sc
                 best_trimmed = trimmed
             if ok:
@@ -1333,7 +1378,7 @@ class LotroSpeaker:
         # Deterministic inter-chunk pause: configurable paragraph pause after paragraph breaks,
         # 260ms after complete sentences, 40ms after mid-sentence clause splits
         if is_paragraph_end:
-            pause_s = self._get_paragraph_pause_sec()
+            pause_s = self._speech_settings[1] if self._speech_settings else self._get_paragraph_pause_sec()
         else:
             stripped_end = (text_chunk or "").strip().rstrip("\"'»”’)")
             pause_s = 0.26 if stripped_end.endswith((".", "!", "?", "…")) else 0.04
@@ -1349,7 +1394,7 @@ class LotroSpeaker:
         1. Preserves paragraph breaks so distinct thoughts get a natural paragraph pause.
         2. Never splits inside sentences on commas <= max_chars or ellipses ('...', '…').
         3. Protects honorifics & abbreviations across DE, EN, FR, ES, IT, NL.
-        4. Merges short fragments (< 18 chars or < 4 words, e.g. "Durell?", "Ja.", "Come closer.") with adjacent sentences.
+        4. Merges only brief one- or two-word fragments with adjacent sentences.
         5. Breaks ultra-long sentences (> max_chars, commas > 260) at clause delimiters for natural phrasing.
         """
         text = (text or "").strip()
@@ -1414,7 +1459,9 @@ class LotroSpeaker:
                 if not s:
                     i += 1
                     continue
-                is_short = len(s) < 18 or len(s.split()) < 4
+                # Keep complete sentences separate, particularly repeated
+                # onsets ("Ich heiße Declan. Ich bin Barde ...").
+                is_short = len(s) < 18 and len(s.split()) < 3
                 if is_short and (i + 1) < len(expanded) and (len(s) + 1 + len(expanded[i + 1])) <= (max_chars + 30):
                     merged.append(f"{s} {expanded[i + 1].strip()}")
                     i += 2
@@ -1525,6 +1572,8 @@ class LotroSpeaker:
         Immediately halts any active speech synthesis and stops audio playback.
         Signals threads to exit and cuts ongoing Windows / Linux sound output.
         """
+        if hasattr(self, "_pending_turn"):
+            self._pending_turn.set()
         if hasattr(self, "_active_stop_event") and self._active_stop_event is not None:
             self._active_stop_event.set()
         if hasattr(self, "_is_speaking_event") and self._is_speaking_event is not None:
@@ -1568,6 +1617,8 @@ class LotroSpeaker:
         narrator_voice=None,
         wait: bool = False,
         extra_meta: dict | None = None,
+        canceled=None,
+        triggered_at=None,
     ):
         """
         Synthesizes authentic speech for given NPC / category and text.
@@ -1579,10 +1630,12 @@ class LotroSpeaker:
         if not raw_text:
             return None
 
-        # Stop any previous playback and reset stop event for this new speech turn
-        self.stop()
-        self._active_stop_event.clear()
-        self._is_speaking_event.set()
+        with self._turn_lock:
+            if canceled and canceled():
+                return None
+            self.stop()
+            turn = threading.Event()
+            self._pending_turn = turn
 
         text = _strip_lotro_markup(raw_text) or raw_text
         text = self.apply_pronunciation(text, lang=lang).strip() or text
@@ -1592,10 +1645,14 @@ class LotroSpeaker:
         active_narrator_voice = (narrator_voice or self.narrator_voice or "man_male_1").strip()
 
         with self._synthesis_lock:
-            if self._active_stop_event.is_set():
-                self._is_speaking_event.clear()
-                self._set_audio_duck(False)
-                return None
+            with self._turn_lock:
+                if turn is not self._pending_turn or turn.is_set() or (canceled and canceled()):
+                    return None
+                self._active_stop_event = turn
+                self._warm_player.cancel = turn
+                self._warm_player.first_block_at = None
+                self._triggered_at = triggered_at
+                self._is_speaking_event.set()
             try:
                 # Determine category & NPC info
                 preferred_voice_id = None
@@ -1686,12 +1743,12 @@ class LotroSpeaker:
                 if mix_plan:
                     n_ref_audio = mix_plan[1][1]
                     n_mtime = int(n_ref_audio.stat().st_mtime) if n_ref_audio.exists() else 0
-                    mix_tag = f"_mix_{mix_plan[1][0]}_{n_ref_audio.name}_{n_mtime}"
+                    mix_tag = f"_mix2_{mix_plan[1][0]}_{n_ref_audio.name}_{n_mtime}"
                 else:
                     mix_tag = ""
 
                 # Refresh live config before hashing so speed/pause changes immediately affect cache key
-                self._get_speed_factor()
+                self._speech_settings = (self._get_speed_factor(), self.paragraph_pause_ms / 1000.0)
                 speed_tag = f"_spd{self.speed}" if self.speed != 100 else ""
                 para_tag = f"_pp{self.paragraph_pause_ms}" if self.paragraph_pause_ms != 550 else ""
 
@@ -1699,7 +1756,7 @@ class LotroSpeaker:
                 ref_mtime = int(ref_audio.stat().st_mtime) if ref_audio.exists() else 0
                 ref_text_hash = hashlib.md5((ref_text or "").encode("utf-8")).hexdigest()[:8]
                 text_hash = hashlib.md5(
-                    f"{SPEAKER_ENGINE_VERSION}_{voice_id}_{ref_audio.name}_{ref_mtime}_{ref_text_hash}_{lang}{speed_tag}{para_tag}{mix_tag}_{text}".encode("utf-8")
+                    f"{WAV_CACHE_VERSION}_{voice_id}_{ref_audio.name}_{ref_mtime}_{ref_text_hash}_{lang}{speed_tag}{para_tag}{mix_tag}_{text}".encode("utf-8")
                 ).hexdigest()
                 cached_wav = Path(output_path) if output_path else (cache_dir / f"{text_hash}.wav")
 
@@ -1726,7 +1783,9 @@ class LotroSpeaker:
                     narr_tuple = (n_voice_id, n_ref_lang, n_ref_audio, n_ref_text, narr_category)
                     mix_sentences, mix_voices, mix_para_ends = [], [], []
                     for seg_text, is_narr in segments:
-                        for sent, is_para_end in self._split_dialogue_chunks_with_breaks(seg_text, lang=lang):
+                        parts = self._split_dialogue_chunks_with_breaks(seg_text, lang=lang)
+                        for idx, (sent, is_para_end) in enumerate(parts):
+                            is_para_end |= idx == len(parts) - 1 and seg_text.endswith("\n\n")
                             mix_sentences.append(sent)
                             mix_voices.append(narr_tuple if is_narr else npc_tuple)
                             mix_para_ends.append(is_para_end)
@@ -1735,7 +1794,7 @@ class LotroSpeaker:
                         print(f"  Mixed narration: {len(segments) - n_narr} speech + {n_narr} narrator segment(s) (narrator voice: {n_voice_id})")
                         self._stream_speech(
                             mix_sentences, voice_id, ref_lang, ref_audio, ref_text, lang, category, cached_wav,
-                            wait=wait, chunk_voices=mix_voices, chunk_paragraph_ends=mix_para_ends,
+                            wait=wait, chunk_voices=mix_voices, chunk_paragraph_ends=mix_para_ends, export=bool(output_path),
                         )
                         return cached_wav
 
@@ -1755,12 +1814,12 @@ class LotroSpeaker:
                     # Asynchronously write to persistent cache in background daemon thread while playing
                     if not output_path:
                         threading.Thread(
-                            target=sf.write,
+                            target=self._write_wav,
                             args=(str(cached_wav), audio_data, 24000),
                             daemon=True
                         ).start()
                     else:
-                        sf.write(str(cached_wav), audio_data, 24000)
+                        self._write_wav(cached_wav, audio_data, 24000)
                     # Immediate in-memory playback with 0ms disk delay
                     self._set_audio_duck(True)
                     self.play_memory_audio(audio_data, sample_rate=24000, wait=wait)
@@ -1769,10 +1828,11 @@ class LotroSpeaker:
                 # For multi-sentence texts, generate and stream sentence by sentence
                 self._stream_speech(
                     sentences, voice_id, ref_lang, ref_audio, ref_text, lang, category, cached_wav,
-                    wait=wait, chunk_paragraph_ends=para_ends,
+                    wait=wait, chunk_paragraph_ends=para_ends, export=bool(output_path),
                 )
                 return cached_wav
             finally:
+                self._speech_settings = None
                 self._is_speaking_event.clear()
                 if wait or self._active_stop_event.is_set():
                     self._set_audio_duck(False)
@@ -1782,7 +1842,17 @@ class LotroSpeaker:
                     except Exception:
                         pass
 
-    def _stream_speech(self, sentences, voice_id, ref_lang, ref_audio, ref_text, lang, category, final_cached_wav, wait: bool = False, chunk_voices=None, chunk_paragraph_ends=None):
+    @staticmethod
+    def _write_wav(path, audio, rate):
+        path = Path(path)
+        tmp = path.with_name(f".{path.stem}.{os.getpid()}.{threading.get_ident()}.tmp.wav")
+        try:
+            sf.write(str(tmp), audio, rate)
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+    def _stream_speech(self, sentences, voice_id, ref_lang, ref_audio, ref_text, lang, category, final_cached_wav, wait: bool = False, chunk_voices=None, chunk_paragraph_ends=None, export=False):
         """Generates and plays sentences sequentially with zero wait-time between chunks and instant cancellation support.
         Optional chunk_voices: per-sentence (voice_id, ref_lang, ref_audio, ref_text, category) tuples for mixed narration."""
         import queue
@@ -1791,10 +1861,12 @@ class LotroSpeaker:
         synthesis_done = threading.Event()
         all_chunks = []
 
+        stop_event = self._active_stop_event
+
         def player_thread():
             import time
 
-            while not self._active_stop_event.is_set():
+            while not stop_event.is_set():
                 try:
                     chunk = audio_queue.get(timeout=0.1)
                 except queue.Empty:
@@ -1802,12 +1874,11 @@ class LotroSpeaker:
                         break
                     continue
 
-                if self._active_stop_event.is_set():
+                if stop_event.is_set():
                     audio_queue.task_done()
                     break
 
                 vol_scale = self._get_volume_scale()
-                scaled_chunk = np.clip(chunk * vol_scale, -1.0, 1.0) if vol_scale < 0.999 else chunk
 
                 # 1. Warm persistent stream fast path (0ms latency, zero gap between sentences)
                 if hasattr(self, "_warm_player") and self._warm_player and self._warm_player._active:
@@ -1815,13 +1886,15 @@ class LotroSpeaker:
                     chunk_dur = len(chunk) / 24000.0
                     t0 = time.time()
                     while (time.time() - t0) < chunk_dur:
-                        if self._active_stop_event.is_set():
+                        self._refresh_playback_gain()
+                        if stop_event.is_set():
                             self._warm_player.stop()
                             break
                         time.sleep(0.015)
                     audio_queue.task_done()
                     continue
 
+                scaled_chunk = np.clip(chunk * vol_scale, -1.0, 1.0) if vol_scale < 0.999 else chunk
                 # 2. Try sounddevice fallback (Cross-platform: Windows, Linux, macOS)
                 played = False
                 try:
@@ -1830,7 +1903,7 @@ class LotroSpeaker:
                     chunk_dur = len(scaled_chunk) / 24000.0
                     t0 = time.time()
                     while (time.time() - t0) < chunk_dur:
-                        if self._active_stop_event.is_set():
+                        if stop_event.is_set():
                             sd.stop()
                             break
                         time.sleep(0.02)
@@ -1839,7 +1912,7 @@ class LotroSpeaker:
                     pass
 
                 # 3. Windows fallback via winsound
-                if not played and not self._active_stop_event.is_set() and sys.platform.startswith("win"):
+                if not played and not stop_event.is_set() and sys.platform.startswith("win"):
                     try:
                         import winsound
                         import io
@@ -1859,7 +1932,7 @@ class LotroSpeaker:
                         pass
 
                 # 4. Linux / macOS CLI player fallback (e.g. if libportaudio2 is not installed)
-                if not played and not self._active_stop_event.is_set() and (sys.platform.startswith("linux") or sys.platform == "darwin"):
+                if not played and not stop_event.is_set() and (sys.platform.startswith("linux") or sys.platform == "darwin"):
                     import tempfile
                     import subprocess
                     tmp_path = None
@@ -1872,7 +1945,7 @@ class LotroSpeaker:
                             try:
                                 proc = subprocess.Popen(player + [tmp_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                                 while proc.poll() is None:
-                                    if self._active_stop_event.is_set():
+                                    if stop_event.is_set():
                                         proc.terminate()
                                         break
                                     time.sleep(0.02)
@@ -1910,10 +1983,10 @@ class LotroSpeaker:
                 is_para_end = bool(chunk_paragraph_ends[i]) if (chunk_paragraph_ends and i < len(chunk_paragraph_ends)) else False
                 chunk = self._synthesize_chunk(
                     sent, c_voice_id, c_ref_lang, c_ref_audio, c_ref_text, lang, c_category,
-                    num_step=step_count, is_paragraph_end=is_para_end,
+                    num_step=step_count, is_paragraph_end=is_para_end, continuation=i > 0,
                 )
                 # Short natural pause whenever the speaker switches between NPC and narrator
-                if chunk_voices and i > 0 and chunk_voices[i][0] != chunk_voices[i - 1][0] and chunk is not None:
+                if chunk_voices and i > 0 and not (chunk_paragraph_ends and chunk_paragraph_ends[i - 1]) and chunk_voices[i][0] != chunk_voices[i - 1][0] and chunk is not None:
                     chunk = np.concatenate([np.zeros(int(0.22 * 24000), dtype=np.asarray(chunk).dtype), chunk])
                 if self._active_stop_event.is_set():
                     print("  [LOTRO-TTS] Synthesis canceled after chunk.")
@@ -1922,23 +1995,39 @@ class LotroSpeaker:
                 all_chunks.append(chunk)
                 if i == 0:
                     self._set_audio_duck(True)
-                    print("  First sentence ready! Playback started instantly via warm stream.")
+                    print("  First sentence ready for playback.")
                 audio_queue.put(chunk)
         finally:
             synthesis_done.set()
             play_t.join(timeout=0.5 if self._active_stop_event.is_set() else None)
             if wait and hasattr(self, "_warm_player") and self._warm_player and self._warm_player._active:
                 while not self._active_stop_event.is_set() and self._warm_player.is_playing():
+                    self._refresh_playback_gain()
                     time.sleep(0.025)
 
         # Write final full dialogue to persistent cache in background thread only if completed without interruption
         if all_chunks and not self._active_stop_event.is_set() and len(all_chunks) == len(sentences):
             full_audio = np.concatenate(all_chunks)
+            if export:
+                self._write_wav(final_cached_wav, full_audio, 24000)
+                return
             threading.Thread(
-                target=sf.write,
+                target=self._write_wav,
                 args=(str(final_cached_wav), full_audio, 24000),
                 daemon=True
             ).start()
+
+    def _refresh_playback_gain(self):
+        # Log outside the real-time callback. Queue mode includes time spent waiting.
+        if self._triggered_at is not None and self._warm_player.first_block_at is not None:
+            latency = (self._warm_player.first_block_at - self._triggered_at) * 1000
+            self._triggered_at = None
+            print(f"[PERF] Trigger to first output block: {latency:.0f} ms")
+        # Keep file I/O off the real-time callback and avoid a stat per audio block.
+        now = time.monotonic()
+        if now >= self._next_volume_poll:
+            self._next_volume_poll = now + 0.1
+            self._warm_player.gain = self._get_volume_scale()
 
     def _get_volume_scale(self) -> float:
         """
@@ -1951,7 +2040,6 @@ class LotroSpeaker:
         try:
             mtime = config_path.stat().st_mtime
             if mtime != self._config_vol_mtime:
-                self._config_vol_mtime = mtime
                 cfg = json.loads(config_path.read_text(encoding="utf-8"))
                 vol = cfg.get("volume", self.volume)
                 self.volume = max(0, min(100, int(vol)))
@@ -1963,6 +2051,7 @@ class LotroSpeaker:
                 if "paragraph_pause_ms" in cfg:
                     pp = cfg.get("paragraph_pause_ms", self.paragraph_pause_ms)
                     self.paragraph_pause_ms = max(0, min(3000, int(pp)))
+                self._config_vol_mtime = mtime
             return self._cached_vol_scale
         except Exception:
             return self._cached_vol_scale
@@ -2000,6 +2089,8 @@ class LotroSpeaker:
 
     def play_memory_audio(self, audio_data, sample_rate=24000, wait: bool = False):
         """Plays float32 audio array directly from memory without touching the hard drive."""
+        if self._active_stop_event.is_set():
+            return
         vol_scale = self._get_volume_scale()
         duration_sec = float(len(audio_data)) / float(sample_rate or 24000)
 
@@ -2008,6 +2099,7 @@ class LotroSpeaker:
             self._warm_player.play(audio_data, vol_scale=vol_scale)
             if wait:
                 while not self._active_stop_event.is_set() and self._warm_player.is_playing():
+                    self._refresh_playback_gain()
                     time.sleep(0.025)
             return
 
