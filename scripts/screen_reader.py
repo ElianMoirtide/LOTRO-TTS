@@ -113,6 +113,11 @@ DIALOG_BUTTON_TOKENS = {
     "later",
     "close",
     "travelnow",
+    "travellater",
+    "finishnow",
+    "finishlater",
+    "completequest",
+    "completelater",
     "enter",
     "launch",
     "annehmen",
@@ -123,12 +128,22 @@ DIALOG_BUTTON_TOKENS = {
     "abbrechen",
     "schliessen",
     "jetztreisen",
+    "spaterreisen",
+    "jetztabschliessen",
+    "spaterabschliessen",
+    "aufgabeabschliessen",
     "accepter",
     "refuser",
     "continuer",
     "terminer",
+    "terminermaintenant",
+    "terminerplustard",
+    "terminerlaquete",
     "annuler",
     "fermer",
+    "plustard",
+    "voyagermaintenant",
+    "voyagerplustard",
 }
 
 CHAT_LINE_RE = re.compile(
@@ -287,20 +302,25 @@ class LotroScreenReader:
         mid = (size - 3) // 2
         gram = query[mid:mid + 3]
         for lang in languages:
-            best, matches = 0, []
+            best, matches, prefix_matches = 0, [], []
             titles = self._all_titles[lang]
             for idx in self._postings[lang].get(gram, ()):
                 norm, qid, raw = titles[idx]
                 n = len(norm)
-                if n < max(6, best) or 4 * min(n, size) < 3 * max(n, size):
+                if n < 6:
                     continue
-                if query in norm or norm in query:
+                if n >= best and 4 * min(n, size) >= 3 * max(n, size) and (query in norm or norm in query):
                     if n > best:
                         best = n
                         matches.clear()
                     matches.append((qid, raw))
+                elif size >= 20 and norm.startswith(query):
+                    # Long LOTRO quest titles are truncated with '...' on screen (often <75% of full DB length)
+                    prefix_matches.append((qid, raw))
             if matches:
                 return matches
+            if prefix_matches:
+                return prefix_matches
         return []
 
     def _init_ocr(self):
@@ -420,9 +440,9 @@ class LotroScreenReader:
         if t == "Aa":
             return True
         n = b["norm"]
-        if len(n) <= 16 and n in DIALOG_BUTTON_TOKENS:
+        if len(n) <= 22 and n in DIALOG_BUTTON_TOKENS:
             return True
-        if 5 <= len(n) <= 14:
+        if 5 <= len(n) <= 20:
             return any(SequenceMatcher(None, n, tok).ratio() >= 0.82 for tok in DIALOG_BUTTON_TOKENS if len(tok) >= 5)
         return False
 
@@ -1278,7 +1298,7 @@ class LotroScreenReader:
                 return missing
             matches.sort(key=lambda r: r[0], reverse=True)
             score, qid, title, body, npc, tid = matches[0]
-            if any(score - other[0] < 0.04 and other[1:] != matches[0][1:] for other in matches[1:]):
+            if any(score - other[0] < 0.04 and (other[3], other[4]) != (body, npc) for other in matches[1:]):
                 return missing
             name = self._extract_player_name_from_ocr(body, dialogue)
             formatted = self._format_player_placeholders(body, lang, player_name=name, player_info=player_info)

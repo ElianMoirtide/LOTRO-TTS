@@ -485,6 +485,84 @@ def generate_database(src_dir: Path, output_db: Path, app_version: str | None = 
         os.replace(staging, output_db)
 
 
+def _backfill_missing_npc_metadata(
+    npcs_dict: dict[int, tuple],
+    custom_overrides: dict[str, dict],
+    voice_pools: dict,
+    default_narrator: str,
+) -> int:
+    """
+    Propagates unambiguous gender (and matching voice_id) to NPC IDs whose gender is missing
+    (e.g. instanced/mission companion variants referenced only in quests.xml) when all known
+    entries sharing the same name_en (and matching race) unanimously agree on one gender.
+    """
+    from assign_voices import get_deterministic_voice_id
+
+    donors_by_name: dict[str, list[tuple]] = {}
+    for row in npcs_dict.values():
+        name_en = row[1]
+        gender = (row[5] or "").strip().upper()
+        if name_en and gender in ("MALE", "FEMALE"):
+            donors_by_name.setdefault(name_en, []).append(row)
+
+    updated = 0
+    for nid, row in list(npcs_dict.items()):
+        _, name_en, name_de, name_fr, name_es, gender, race, url, voice_id = row
+        if not name_en or (gender or "").strip():
+            continue
+
+        donors = donors_by_name.get(name_en)
+        if not donors:
+            continue
+
+        if race:
+            race_low = race.strip().lower()
+            matching_donors = [d for d in donors if not d[6] or d[6].strip().lower() == race_low]
+        else:
+            matching_donors = donors
+
+        if not matching_donors:
+            continue
+
+        distinct_genders = {(d[5] or "").strip().upper() for d in matching_donors if (d[5] or "").strip()}
+        if len(distinct_genders) != 1:
+            continue
+
+        inferred_gender = next(iter(distinct_genders))
+        inferred_race = race
+        if not inferred_race:
+            distinct_races = {d[6].strip() for d in matching_donors if d[6] and d[6].strip()}
+            if len(distinct_races) == 1:
+                inferred_race = next(iter(distinct_races))
+
+        clean_name = name_en.strip("'\"` \t\r\n")
+        custom = next(
+            (
+                custom_overrides[k]
+                for name in (str(nid), name_en, clean_name, name_de, name_fr, name_es)
+                if name
+                for k in (name, name.lower())
+                if k in custom_overrides
+            ),
+            {},
+        )
+        if custom.get("voice_id"):
+            inferred_voice = custom["voice_id"]
+        else:
+            distinct_voices = {d[8] for d in matching_donors if d[8]}
+            if len(distinct_voices) == 1:
+                inferred_voice = next(iter(distinct_voices))
+            else:
+                inferred_voice = get_deterministic_voice_id(
+                    nid, inferred_gender, inferred_race, voice_pools, default_narrator, name_en=name_en
+                )
+
+        npcs_dict[nid] = (nid, name_en, name_de, name_fr, name_es, inferred_gender, inferred_race, url, inferred_voice)
+        updated += 1
+
+    return updated
+
+
 def _build_database(conn, src_dir, output_db, app_version):
     from assign_voices import load_voice_pools, get_deterministic_voice_id
     from pack_catalog import PACK_DEFINITIONS, load_lotro_metadata, classify_quest_pack
@@ -917,6 +995,9 @@ def _build_database(conn, src_dir, output_db, app_version):
                 nid, gender, race, voice_pools, default_narrator, name_en=name_en)
             npcs_dict[nid] = (nid, name_en, *names, gender, race,
                                custom.get("url") or race_info.get("url"), voice_id)
+    backfilled = _backfill_missing_npc_metadata(npcs_dict, custom_overrides, voice_pools, default_narrator)
+    if backfilled:
+        logger.info(f"Backfilled unambiguous gender/voice for {backfilled} duplicate-name NPC IDs")
     logger.info(f"Total NPCs (including quest interactables): {len(npcs_dict)}")
 
     # -------------------------------------------------------------
