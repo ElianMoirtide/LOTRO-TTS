@@ -68,7 +68,7 @@ except ImportError:
 
 # Voice prompts are reusable across changes to the waveform trimming rules.
 SPEAKER_ENGINE_VERSION = "v7"
-WAV_CACHE_VERSION = "v9"
+WAV_CACHE_VERSION = "v10"
 
 
 def _norm_npc_key(name: str | None) -> str:
@@ -1295,11 +1295,23 @@ class LotroSpeaker:
     def _clean_generated_chunk(self, audio_tensor, sample_rate=24000, pretrimmed=False, pause_s: float = 0.26):
         """
         Gentle audio post-processor preserving natural word endings with 45ms lead / 110ms trail,
-        a short de-click ramp and a deterministic inter-chunk pause (pause_s).
+        active-speech RMS loudness normalization (~-18.8 dBFS, peak-capped at 0.95),
+        a short de-click ramp, and a deterministic inter-chunk pause (pause_s).
         """
         wav = np.asarray(audio_tensor, dtype=np.float32) if pretrimmed else self._trim_raw_chunk(audio_tensor, sample_rate)
         if wav.size == 0:
             return wav
+
+        # Active-speech RMS normalization so quiet/loud reference voices play at a consistent level
+        active_samples = wav[np.abs(wav) > 0.008]
+        if active_samples.size >= int(0.05 * sample_rate):
+            active_rms = float(np.sqrt(np.mean(active_samples ** 2)))
+            peak = float(np.max(np.abs(wav)))
+            if active_rms > 1e-4 and peak > 1e-4:
+                gain = max(0.50, min(3.16, 0.115 / active_rms))
+                gain = min(gain, 0.95 / peak)
+                if abs(gain - 1.0) > 0.03:
+                    wav = wav * np.float32(gain)
 
         fade_len = min(int(0.003 * sample_rate), wav.size // 4)
         if fade_len > 1:
