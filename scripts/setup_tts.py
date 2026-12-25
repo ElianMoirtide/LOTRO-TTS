@@ -17,15 +17,36 @@ LOTRO-TTS Setup Script
 import argparse
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tarfile
+import time
+import urllib.error
 import urllib.request
+import zipfile
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 WIN64_DIR = BASE_DIR / "python" / "win64"
 LINUX64_DIR = BASE_DIR / "python" / "linux64"
 SETUP_MARKER = BASE_DIR / "python" / ".setup_incomplete"
+AUDIOCPP_DIR = BASE_DIR / "engine" / "audiocpp"
+MODELS_DIR = BASE_DIR / "models" / "qwen3-tts"
+
+AUDIOCPP_VERSION = "v0.9.9"
+AUDIOCPP_RELEASE_BASE = f"https://github.com/0xShug0/audio.cpp/releases/download/{AUDIOCPP_VERSION}"
+
+GGUF_DOWNLOAD_URLS = {
+    "0.6b": (
+        "qwen3-tts-12hz-0.6b-base-q8_0.gguf",
+        "https://huggingface.co/audio-cpp/audio.cpp-gguf/resolve/main/Qwen3-TTS-12Hz-0.6B-Base-GGUF/qwen3-tts-12hz-0.6b-base-q8_0.gguf",
+    ),
+    "1.7b": (
+        "qwen3-tts-12hz-1.7b-base-q8_0_v2.gguf",
+        "https://huggingface.co/audio-cpp/audio.cpp-gguf/resolve/main/Qwen3-TTS-12Hz-1.7B-Base-GGUF/qwen3-tts-12hz-1.7b-base-q8_0_v2.gguf",
+    ),
+}
 
 STANDALONE_PYTHON_LINUX_URL = (
     "https://github.com/astral-sh/python-build-standalone/releases/download/20241016/"
@@ -511,21 +532,312 @@ def install_packages(mode: str):
     subprocess.run(verify_cmd, check=True, env=verify_env)
 
 
+def download_file(url: str, dest: Path, label: str = "", max_retries: int = 5):
+    """Downloads a URL to dest atomically with automatic retries and HTTP Range resume support."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_suffix(dest.suffix + ".part")
+    tag = label or dest.name
+
+    for attempt in range(1, max_retries + 1):
+        try:
+            existing = tmp.stat().st_size if tmp.exists() else 0
+            headers = {"User-Agent": "LOTRO-TTS-Setup/2.0"}
+            if existing > 0:
+                headers["Range"] = f"bytes={existing}-"
+
+            if attempt == 1:
+                print(f"Downloading {tag}...", flush=True)
+            else:
+                print(f"Retrying {tag} (attempt {attempt}/{max_retries}, resuming at {existing // 1048576} MB)...", flush=True)
+
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                status = getattr(resp, "status", 200)
+                if existing > 0 and status == 206:
+                    content_len = int(resp.headers.get("Content-Length") or 0)
+                    total = existing + content_len if content_len > 0 else 0
+                    mode = "ab"
+                    done = existing
+                else:
+                    total = int(resp.headers.get("Content-Length") or 0)
+                    mode = "wb"
+                    done = 0
+
+                last_pct = int(done * 100 / total) - 5 if total > 0 else -5
+                with open(tmp, mode) as f:
+                    while True:
+                        chunk = resp.read(1024 * 512)
+                        if not chunk:
+                            break
+                        f.write(chunk)
+                        done += len(chunk)
+                        if total > 0:
+                            pct = int(done * 100 / total)
+                            if pct >= last_pct + 5 or pct == 100:
+                                print(f"  {tag}: {pct}% ({done // 1048576} / {total // 1048576} MB)", flush=True)
+                                last_pct = pct
+
+                if total > 0 and done < total:
+                    raise IOError(f"Incomplete download ({done} / {total} bytes)")
+
+            os.replace(tmp, dest)
+            print(f"[OK] Saved {dest.name} ({dest.stat().st_size // 1048576} MB)", flush=True)
+            return
+        except (urllib.error.URLError, ConnectionError, TimeoutError, OSError) as e:
+            if attempt >= max_retries:
+                raise
+            wait_s = min(15, 2 * attempt)
+            print(f"  [WARN] Network error on {tag}: {e} — retrying in {wait_s}s...", flush=True)
+            time.sleep(wait_s)
+
+
+def _extract_archive_flat_into(archive_path: Path, target_dir: Path):
+    """Extracts zip or tar.gz archive into target_dir, flattening a single top-level folder if present."""
+    target_dir.mkdir(parents=True, exist_ok=True)
+    if archive_path.suffix == ".zip":
+        with zipfile.ZipFile(archive_path, "r") as zf:
+            names = [n for n in zf.namelist() if not n.endswith("/")]
+            top_dirs = {n.split("/", 1)[0] for n in names if "/" in n}
+            strip_top = len(top_dirs) == 1 and all("/" in n for n in names)
+            for member in zf.infolist():
+                if member.is_dir():
+                    continue
+                rel = member.filename.split("/", 1)[1] if strip_top else member.filename
+                out_path = target_dir / rel
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(member, "r") as src, open(out_path, "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+    else:
+        with tarfile.open(archive_path, "r:gz") as tf:
+            all_members = [m for m in tf.getmembers() if m.isfile() or m.issym() or m.islnk()]
+            top_dirs = {m.name.split("/", 1)[0] for m in all_members if "/" in m.name}
+            strip_top = len(top_dirs) == 1 and all("/" in m.name for m in all_members)
+            for m in all_members:
+                rel = m.name.split("/", 1)[1] if strip_top else m.name
+                if not rel or rel.startswith("/") or ".." in Path(rel).parts:
+                    continue
+                out_path = target_dir / rel
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                if m.issym():
+                    if out_path.exists() or out_path.is_symlink():
+                        out_path.unlink()
+                    os.symlink(m.linkname, out_path)
+                elif m.islnk():
+                    link_rel = m.linkname.split("/", 1)[1] if (strip_top and "/" in m.linkname) else m.linkname
+                    src_target = target_dir / link_rel
+                    if out_path.exists() or out_path.is_symlink():
+                        out_path.unlink()
+                    if src_target.exists():
+                        os.link(src_target, out_path)
+                elif m.isfile():
+                    with tf.extractfile(m) as src, open(out_path, "wb") as dst:
+                        shutil.copyfileobj(src, dst)
+                    if not sys.platform.startswith("win") and ((m.mode & 0o111) or "audiocpp" in out_path.name):
+                        out_path.chmod(0o755)
+
+
+def install_qwen3_audiocpp(mode: str, model_size: str):
+    """Downloads audio.cpp server binaries + Qwen3-TTS GGUF model + lightweight Python/OCR runtime (no PyTorch)."""
+    hw = mode.lower().strip()
+    if hw == "auto":
+        nvidia_info = detect_nvidia_gpu()
+        if nvidia_info.get("gpu_name"):
+            hw = "nvidia"
+        elif detect_amd_gpu():
+            hw = "vulkan"
+        else:
+            hw = "cpu"
+        print(f"\n[AUTO-DETECTION] Qwen3-TTS audio.cpp hardware backend: {hw.upper()}", flush=True)
+
+    is_win = sys.platform.startswith("win")
+    cuda_tag = None
+    if hw in ("nvidia", "cuda", "gpu", "cu126", "cu128", "cu130"):
+        gpu_info = detect_nvidia_gpu()
+        use_cu13 = (hw == "cu130") or (hw not in ("cu126", "cu128") and gpu_info.get("is_blackwell", False))
+        cuda_tag = "cu130" if use_cu13 else "cu126"
+        if is_win:
+            if use_cu13:
+                archives = [
+                    f"audio-{AUDIOCPP_VERSION}-bin-windows-x64-cuda13.3.zip",
+                    f"audio-{AUDIOCPP_VERSION}-cudart-windows-x64-cuda13.3.zip",
+                ]
+            else:
+                archives = [
+                    f"audio-{AUDIOCPP_VERSION}-bin-windows-x64-cuda12.4.zip",
+                    f"audio-{AUDIOCPP_VERSION}-cudart-windows-x64-cuda12.4.zip",
+                ]
+        else:
+            archives = [
+                f"audio-{AUDIOCPP_VERSION}-bin-ubuntu-x64-cuda12.8-colab.tar.gz",
+                f"audio-{AUDIOCPP_VERSION}-cudart-ubuntu-x64-cuda12.8.tar.gz",
+            ]
+    elif hw in ("vulkan", "amd", "rocm", "intel"):
+        archives = [
+            f"audio-{AUDIOCPP_VERSION}-bin-windows-x64-vulkan-portable.zip"
+            if is_win
+            else f"audio-{AUDIOCPP_VERSION}-bin-ubuntu-x64-vulkan-portable.tar.gz"
+        ]
+    else:
+        archives = [
+            f"audio-{AUDIOCPP_VERSION}-bin-windows-x64-cpu-portable.zip"
+            if is_win
+            else f"audio-{AUDIOCPP_VERSION}-bin-ubuntu-x64-cpu-portable.tar.gz"
+        ]
+
+    print("\n========================================================", flush=True)
+    print(f"Installing audio.cpp {AUDIOCPP_VERSION} ({hw.upper()}) into {AUDIOCPP_DIR}...", flush=True)
+    print("========================================================", flush=True)
+
+    AUDIOCPP_DIR.mkdir(parents=True, exist_ok=True)
+    marker_file = AUDIOCPP_DIR / ".installed_archives"
+    installed_set = set()
+    if marker_file.is_file():
+        try:
+            installed_set = {l.strip() for l in marker_file.read_text(encoding="utf-8").splitlines() if l.strip()}
+        except Exception:
+            installed_set = set()
+
+    if installed_set and not installed_set.issubset(set(archives)):
+        shutil.rmtree(AUDIOCPP_DIR, ignore_errors=True)
+        AUDIOCPP_DIR.mkdir(parents=True, exist_ok=True)
+        installed_set = set()
+
+    tmp_dir = BASE_DIR / "cache" / "setup_tmp"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+
+    for asset_name in archives:
+        if asset_name in installed_set:
+            print(f"[OK] Already installed: {asset_name}", flush=True)
+            continue
+        url = f"{AUDIOCPP_RELEASE_BASE}/{asset_name}"
+        dest = tmp_dir / asset_name
+        download_file(url, dest, asset_name)
+        print(f"Extracting {asset_name}...", flush=True)
+        _extract_archive_flat_into(dest, AUDIOCPP_DIR)
+        dest.unlink(missing_ok=True)
+        installed_set.add(asset_name)
+        marker_file.write_text("\n".join(sorted(installed_set)) + "\n", encoding="utf-8")
+
+    gguf_name, gguf_url = GGUF_DOWNLOAD_URLS[model_size]
+    gguf_dest = MODELS_DIR / gguf_name
+    if gguf_dest.is_file() and gguf_dest.stat().st_size > 100_000_000:
+        print(f"\n[OK] Qwen3-TTS GGUF already present: {gguf_dest} ({gguf_dest.stat().st_size // 1048576} MB)", flush=True)
+    else:
+        print("\n========================================================", flush=True)
+        print(f"Downloading Qwen3-TTS {model_size.upper()} Base GGUF model...", flush=True)
+        print("========================================================", flush=True)
+        download_file(gguf_url, gguf_dest, gguf_name)
+
+    core_packages = [
+        "soundfile",
+        "sounddevice",
+        "imageio-ffmpeg",
+        "scipy",
+        "numpy",
+        "rapidocr_onnxruntime",
+        "mss",
+        "psutil",
+        "pynput",
+        "Pillow",
+    ]
+    if sys.platform.startswith("linux"):
+        core_packages.append("jeepney")
+
+    pip_env = linux_pip_build_env()
+    print("\n========================================================", flush=True)
+    print("Installing Lightweight Python Audio & OCR Dependencies:", flush=True)
+    print(f"  {', '.join(core_packages)}", flush=True)
+    print("========================================================", flush=True)
+    subprocess.run(
+        [
+            str(PYTHON_EXE), "-m", "pip", "install",
+            "--upgrade", "--no-input", "--disable-pip-version-check", "--no-warn-script-location",
+        ] + core_packages,
+        check=True,
+        env=pip_env,
+    )
+
+    if cuda_tag:
+        print(f"\nConfiguring ONNX Runtime GPU for {cuda_tag.upper()} (no PyTorch required)...", flush=True)
+        ort_pkg = "onnxruntime-gpu" if cuda_tag == "cu130" else "onnxruntime-gpu==1.20.0"
+        subprocess.run(
+            [
+                str(PYTHON_EXE), "-m", "pip", "install", ort_pkg,
+                "--upgrade", "--no-deps", "--no-input",
+                "--disable-pip-version-check", "--no-warn-script-location",
+            ],
+            check=False,
+            env=pip_env,
+        )
+        subprocess.run(
+            [
+                str(PYTHON_EXE), "-m", "pip", "install", "nvidia-cudnn-cu12",
+                "--no-input", "--disable-pip-version-check", "--no-warn-script-location",
+            ],
+            check=False,
+            env=pip_env,
+        )
+
+    provision_code = (
+        "import shutil, sys; from pathlib import Path; "
+        "import imageio_ffmpeg; "
+        "src = Path(imageio_ffmpeg.get_ffmpeg_exe()); "
+        "py_dir = Path(sys.executable).resolve().parent; "
+        "dst_dir = (py_dir / 'Scripts') if sys.platform.startswith('win') else py_dir; "
+        "dst_dir.mkdir(parents=True, exist_ok=True); "
+        "dst = dst_dir / ('ffmpeg.exe' if sys.platform.startswith('win') else 'ffmpeg'); "
+        "shutil.copy2(src, dst) if (src.is_file() and not dst.exists()) else None; "
+        "(dst.chmod(0o755) if (not sys.platform.startswith('win') and dst.exists()) else None); "
+        "print(f'Portable FFmpeg ready: {dst}')"
+    )
+    subprocess.run([str(PYTHON_EXE), "-c", provision_code], check=False)
+
+    verify_code = (
+        "import sys; sys.path.insert(0, 'scripts'); "
+        "import soundfile, rapidocr_onnxruntime, qwen3_backend; "
+        "from pathlib import Path; base = Path('.').resolve(); "
+        "srv = qwen3_backend.find_audiocpp_server_binary(base); "
+        f"gguf = qwen3_backend.find_gguf_model_path(base, {model_size!r}); "
+        "print(f'audio.cpp server: {srv}'); "
+        "print(f'Qwen3-TTS GGUF  : {gguf}'); "
+        "assert srv is not None and gguf is not None, 'audio.cpp binary or GGUF model missing!'"
+    )
+    print("\n========================================================", flush=True)
+    print("Verifying Qwen3-TTS Installation:", flush=True)
+    print("========================================================", flush=True)
+    subprocess.run([str(PYTHON_EXE), "-c", verify_code], cwd=str(BASE_DIR), check=True)
+
+
 def main():
     ensure_linux_python()
 
     parser = argparse.ArgumentParser(description="LOTRO-TTS Setup")
     parser.add_argument(
+        "--engine",
+        choices=["omnivoice", "qwen3"],
+        default="omnivoice",
+        help="TTS engine to install: omnivoice (default, quality PyTorch) or qwen3 (fast lightweight audio.cpp GGUF)",
+    )
+    parser.add_argument(
+        "--model",
+        choices=["0.6b", "1.7b"],
+        default="0.6b",
+        help="Qwen3-TTS GGUF model size (only used with --engine qwen3): 0.6b (default) or 1.7b",
+    )
+    parser.add_argument(
         "--mode",
-        choices=["auto", "gpu", "nvidia", "cuda", "cu126", "cu128", "cu130", "amd", "rocm", "cpu"],
+        choices=["auto", "gpu", "nvidia", "cuda", "cu126", "cu128", "cu130", "amd", "rocm", "vulkan", "cpu"],
         default="auto",
-        help="Compute mode: auto (default: auto-detects NVIDIA/Blackwell vs AMD ROCm vs CPU), nvidia, cu130, cu126, amd, or cpu"
+        help="Compute mode: auto, nvidia, cu130, cu126, amd, vulkan (Qwen3), or cpu"
     )
     args = parser.parse_args()
 
     print("=" * 60)
     print("LOTRO-TTS Audio & TTS Environment Setup")
-    print(f"Target Mode: {args.mode.upper()}")
+    if args.engine == "qwen3":
+        print(f"Engine: QWEN3-TTS (audio.cpp) | Model: {args.model.upper()} | Mode: {args.mode.upper()}")
+    else:
+        print(f"Engine: OMNIVOICE | Target Mode: {args.mode.upper()}")
     print("=" * 60)
 
     SETUP_MARKER.parent.mkdir(parents=True, exist_ok=True)
@@ -533,7 +845,10 @@ def main():
 
     enable_site_packages()
     install_pip()
-    install_packages(args.mode)
+    if args.engine == "qwen3":
+        install_qwen3_audiocpp(args.mode, args.model)
+    else:
+        install_packages(args.mode)
 
     if SETUP_MARKER.exists():
         SETUP_MARKER.unlink()

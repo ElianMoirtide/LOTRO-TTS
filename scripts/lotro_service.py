@@ -46,6 +46,23 @@ if sys.platform.startswith("win"):
 base_dir = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(base_dir / "scripts"))
 
+# Register CUDA/cuDNN DLL directories on Windows so GPU RapidOCR (onnxruntime-gpu) works
+# even on lightweight Qwen3-TTS (audio.cpp) installs without PyTorch.
+if sys.platform.startswith("win") and hasattr(os, "add_dll_directory"):
+    _dll_dirs = [base_dir / "engine" / "audiocpp"]
+    _nv_root = Path(sys.executable).resolve().parent / "Lib" / "site-packages" / "nvidia"
+    if _nv_root.is_dir():
+        for _bin in _nv_root.glob("*/bin"):
+            if _bin.is_dir():
+                _dll_dirs.append(_bin)
+    for _d in _dll_dirs:
+        if _d.is_dir():
+            try:
+                os.add_dll_directory(str(_d))
+                os.environ["PATH"] = str(_d) + os.pathsep + os.environ.get("PATH", "")
+            except Exception:
+                pass
+
 from screen_reader import LotroScreenReader, PlayerInfo
 from tts_speaker import LotroSpeaker
 from translator import LotroTranslator
@@ -387,6 +404,9 @@ class LotroPipelineService:
         skip_hotkey: str = "end",
         emit_duck_events: bool = False,
         gui_ipc: bool = False,
+        tts_engine: str = "omnivoice",
+        qwen_backend: str = "audiocpp",
+        qwen_model: str = "0.6b",
     ):
         self.lotro_docs_dir = Path(lotro_docs_dir)
         self.script_log_path = self.lotro_docs_dir / "Script.log"
@@ -396,6 +416,9 @@ class LotroPipelineService:
         self.enable_mouse = enable_mouse
         self.game_lang = game_lang.lower().strip()
         self.tts_lang = tts_lang.lower().strip()
+        self.tts_engine = "qwen3" if (tts_engine or "").strip().lower().startswith("qwen") else "omnivoice"
+        self.qwen_backend = (qwen_backend or "audiocpp").strip().lower()
+        self.qwen_model = "1.7b" if "1.7" in str(qwen_model or "") else "0.6b"
         self.stop_hotkey = (stop_hotkey or "pause").lower().strip()
         self.narrator_mode = bool(narrator_mode)
         self.narrator_voice = str(narrator_voice).strip() if narrator_voice else "man_male_1"
@@ -408,7 +431,7 @@ class LotroPipelineService:
         self.emit_duck_events = bool(emit_duck_events)
         self.gui_ipc = bool(gui_ipc)
 
-        # Auto-detect CUDA/ROCm GPU (activating Low-End GPU mode <= 6.5 GB VRAM) and verify kernel execution
+        # Auto-detect CUDA/ROCm/Vulkan GPU (activating Low-End GPU mode <= 6.5 GB VRAM) and verify kernel execution
         from tts_speaker import resolve_compute_profile
         device, low_vram, profile_desc = resolve_compute_profile(mode)
         use_gpu_ocr = (device == "cuda") and (not low_vram)
@@ -433,7 +456,8 @@ class LotroPipelineService:
         self.screen_reader = LotroScreenReader(str(self.db_path), eager_init=True, use_gpu_ocr=use_gpu_ocr)
 
         mode_label = f"{device.upper()} / LOW-END GPU" if low_vram else device.upper()
-        logger.info(f"Initializing TTS Speaker on device [{mode_label}] (Voices: {self.voices_dir})")
+        engine_label = f"Qwen3-TTS ({self.qwen_backend}:{self.qwen_model})" if self.tts_engine == "qwen3" else "OmniVoice"
+        logger.info(f"Initializing {engine_label} Speaker on device [{mode_label}] (Voices: {self.voices_dir})")
         self.speaker = LotroSpeaker(
             str(self.voices_dir),
             str(self.db_path),
@@ -447,8 +471,11 @@ class LotroPipelineService:
             low_vram=low_vram,
             emit_duck_events=self.emit_duck_events,
             emit_voice_meta=self.gui_ipc,
+            tts_engine=self.tts_engine,
+            qwen_backend=self.qwen_backend,
+            qwen_model=self.qwen_model,
         )
-        self.translator = LotroTranslator(device="cpu" if low_vram else device)
+        self.translator = LotroTranslator(device="cpu" if (low_vram or device == "vulkan") else device)
         if self.tts_lang in ("it", "nl"):
             self.translator.preload(self.tts_lang, src_lang=self.game_lang)
 
@@ -1566,25 +1593,27 @@ class LotroPipelineService:
         try:
             from pynput import mouse
 
-            def on_click(x, y, button, pressed):
-                if pressed and button == mouse.Button.middle:
-                    self._refresh_live_config()
-                    # In Interrupt Mode, Mouse 3 acts as smart trigger/stop toggle;
-                    # in Queue Mode, Mouse 3 queues new dialogues without interrupting current speech.
-                    if not self.queue_mode and (
-                        self._is_scanning or self._is_speaking or (self.speaker and self.speaker.is_speaking())
-                    ):
-                        logger.info("Middle mouse button (Mouse 3) clicked while active -> Stopping dialogue!")
-                        self.force_stop()
-                        return
+            def _handle_middle_click():
+                self._refresh_live_config()
+                if not self.queue_mode and (
+                    self._is_scanning or self._is_speaking or (self.speaker and self.speaker.is_speaking())
+                ):
+                    logger.info("Middle mouse button (Mouse 3) clicked while active -> Stopping dialogue!")
+                    self.force_stop()
+                    return
 
-                    msg = (
-                        "Middle mouse button (Mouse 3) clicked -> Capturing & queuing dialogue!"
-                        if self.queue_mode
-                        else "Middle mouse button (Mouse 3) clicked -> Triggering dialogue scan!"
-                    )
-                    logger.info(msg)
-                    threading.Thread(target=self.handle_trigger, daemon=True).start()
+                msg = (
+                    "Middle mouse button (Mouse 3) clicked -> Capturing & queuing dialogue!"
+                    if self.queue_mode
+                    else "Middle mouse button (Mouse 3) clicked -> Triggering dialogue scan!"
+                )
+                logger.info(msg)
+                self.handle_trigger()
+
+            def on_click(x, y, button, pressed):
+                # Keep the Windows WH_MOUSE_LL callback strictly non-blocking so the OS cursor never stutters.
+                if pressed and button == mouse.Button.middle:
+                    threading.Thread(target=_handle_middle_click, daemon=True).start()
 
             listener = mouse.Listener(on_click=on_click)
             listener.daemon = True
@@ -1918,7 +1947,7 @@ def load_or_prompt_config(base_dir: Path, force_prompt: bool = False) -> tuple[s
 
     # Save atomically to config.json so an empty 0 KB file can never be left behind
     try:
-        payload = json.dumps({"version": "v2.0-rc10", "game_lang": game_lang, "tts_lang": tts_lang}, indent=2) + "\n"
+        payload = json.dumps({"version": "v2.0-rc11", "game_lang": game_lang, "tts_lang": tts_lang}, indent=2) + "\n"
         tmp_file = config_file.with_suffix(".json.tmp")
         tmp_file.write_text(payload, encoding="utf-8")
         os.replace(str(tmp_file), str(config_file))
@@ -1941,9 +1970,27 @@ def main():
     )
     parser.add_argument(
         "--mode",
-        choices=["auto", "cuda", "low-gpu", "low_vram", "cpu"],
+        choices=["auto", "cuda", "low-gpu", "low_vram", "vulkan", "cpu"],
         default="auto",
         help="Compute mode (auto detects GPU and enables Low-End GPU mode <= 6.5 GB VRAM)",
+    )
+    parser.add_argument(
+        "--tts-engine",
+        choices=["omnivoice", "qwen3"],
+        default=None,
+        help="TTS engine: omnivoice (quality) or qwen3 (fast GGUF via audio.cpp)",
+    )
+    parser.add_argument(
+        "--qwen-backend",
+        choices=["auto", "audiocpp", "pytorch"],
+        default="audiocpp",
+        help="Qwen3-TTS backend (default: audiocpp)",
+    )
+    parser.add_argument(
+        "--qwen-model",
+        choices=["0.6b", "1.7b"],
+        default=None,
+        help="Qwen3-TTS model size (0.6b or 1.7b)",
     )
     parser.add_argument("--no-mouse", action="store_true", help="Disable middle mouse button trigger")
     parser.add_argument("--client-lang", type=str, default=None, help="Force LOTRO game client language (en, de, fr)")
@@ -2024,9 +2071,15 @@ def main():
     configured_volume = 80
     configured_speed = 100
     configured_paragraph_pause_ms = 550
+    configured_tts_engine = "omnivoice"
+    configured_qwen_model = "0.6b"
     if config_file.exists():
         try:
             cfg = json.loads(config_file.read_text(encoding="utf-8"))
+            if cfg.get("tts_engine"):
+                configured_tts_engine = str(cfg["tts_engine"]).lower().strip()
+            if cfg.get("qwen_model"):
+                configured_qwen_model = str(cfg["qwen_model"]).lower().strip()
             if cfg.get("stop_hotkey"):
                 configured_stop_hotkey = str(cfg["stop_hotkey"]).lower().strip()
             if "replay_hotkey" in cfg and cfg["replay_hotkey"] is not None:
@@ -2048,6 +2101,8 @@ def main():
         except Exception:
             pass
 
+    tts_engine = args.tts_engine or configured_tts_engine
+    qwen_model = args.qwen_model or configured_qwen_model
     stop_hotkey = args.stop_hotkey or configured_stop_hotkey
     replay_hotkey = args.replay_hotkey if args.replay_hotkey is not None else configured_replay_hotkey
     skip_hotkey = args.skip_hotkey if args.skip_hotkey is not None else configured_skip_hotkey
@@ -2076,8 +2131,9 @@ def main():
     queue_info = " | Queue Mode = [ENABLED]" if queue_mode else " | Queue Mode = [DISABLED]"
     replay_info = f" | Replay Hotkey = [{replay_hotkey.upper()}]" if replay_hotkey and replay_hotkey not in ("none", "off", "disabled") else ""
     skip_info = f" | Skip Hotkey = [{skip_hotkey.upper()}]" if skip_hotkey and skip_hotkey not in ("none", "off", "disabled") else ""
+    engine_tag = f"Qwen3-TTS ({qwen_model.upper()})" if tts_engine == "qwen3" else "OmniVoice"
     logger.info(
-        f"Active Settings: Game Client = [{game_lang.upper()}] | TTS Speech = [{tts_lang.upper()}] | Stop Hotkey = [{stop_hotkey.upper()}]{replay_info}{skip_info} | Volume = [{volume}%] | Speed = [{speed}%]{queue_info}{narrator_info}"
+        f"Active Settings: Engine = [{engine_tag}] | Game Client = [{game_lang.upper()}] | TTS Speech = [{tts_lang.upper()}] | Stop Hotkey = [{stop_hotkey.upper()}]{replay_info}{skip_info} | Volume = [{volume}%] | Speed = [{speed}%]{queue_info}{narrator_info}"
     )
 
     service = LotroPipelineService(
@@ -2099,6 +2155,9 @@ def main():
         skip_hotkey=skip_hotkey,
         emit_duck_events=args.emit_duck_events,
         gui_ipc=args.gui_ipc,
+        tts_engine=tts_engine,
+        qwen_backend=args.qwen_backend,
+        qwen_model=qwen_model,
     )
     service.watch_script_log()
 

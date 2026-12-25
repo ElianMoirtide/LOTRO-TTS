@@ -9,7 +9,18 @@ namespace LotroTtsGui
 {
     public class SetupAiDialog : Window
     {
+        public string SelectedEngine { get; private set; } = "omnivoice";
+        public string SelectedModel { get; private set; } = "0.6b";
         public string? SelectedMode { get; private set; }
+
+        private ComboBox cmbEngine = null!;
+        private StackPanel pnlQwenModel = null!;
+        private ComboBox cmbQwenModel = null!;
+        private TextBlock lblAmdTitle = null!;
+        private TextBlock lblAmdDesc = null!;
+        private TextBlock lblAmdWarn = null!;
+        private TextBlock lblCpuDesc = null!;
+        private (string name, double computeCap, bool isBlackwell, bool isNvidia, bool isAmd) detectedGpu;
 
         private readonly IBrush bgDark = new SolidColorBrush(Color.FromRgb(20, 22, 28));
         private readonly IBrush bgCard = new SolidColorBrush(Color.FromRgb(30, 34, 43));
@@ -22,13 +33,16 @@ namespace LotroTtsGui
         private readonly IBrush greenOk = new SolidColorBrush(Color.FromRgb(60, 180, 80));
         private readonly IBrush redAmd = new SolidColorBrush(Color.FromRgb(220, 75, 65));
 
-        public SetupAiDialog()
+        public SetupAiDialog(string initialEngine = "omnivoice", string initialModel = "0.6b")
         {
-            Title = "LOTRO-TTS — Select Hardware Acceleration";
-            Width = 680;
-            Height = 540;
-            MinWidth = 620;
-            MinHeight = 500;
+            SelectedEngine = (initialEngine ?? "omnivoice").Trim().ToLowerInvariant() == "qwen3" ? "qwen3" : "omnivoice";
+            SelectedModel = (initialModel ?? "0.6b").Trim().ToLowerInvariant() == "1.7b" ? "1.7b" : "0.6b";
+
+            Title = "LOTRO-TTS — Setup TTS Engine & Hardware Acceleration";
+            Width = 720;
+            Height = 640;
+            MinWidth = 660;
+            MinHeight = 580;
             WindowStartupLocation = WindowStartupLocation.CenterOwner;
             Background = bgDark;
             CanResize = false;
@@ -38,29 +52,30 @@ namespace LotroTtsGui
 
         private void InitializeUi()
         {
-            var gpu = DetectGpuHardware();
+            detectedGpu = DetectGpuHardware();
+            var gpu = detectedGpu;
 
             var mainGrid = new Grid
             {
                 Margin = new Thickness(20),
-                RowDefinitions = new RowDefinitions("Auto,Auto,Auto,Auto,Auto,*")
+                RowDefinitions = new RowDefinitions("Auto,Auto,Auto,Auto,Auto,Auto,*")
             };
 
             // 0. Header
             var headerStack = new StackPanel
             {
-                Margin = new Thickness(0, 0, 0, 16)
+                Margin = new Thickness(0, 0, 0, 12)
             };
             var lblTitle = new TextBlock
             {
-                Text = "Choose Acceleration for TTS (GPU/CPU)",
+                Text = "Choose TTS Engine & Hardware Acceleration",
                 FontSize = 18,
                 FontWeight = FontWeight.Bold,
                 Foreground = goldAccent
             };
             var lblSubtitle = new TextBlock
             {
-                Text = "Select the hardware backend matching your system's graphics card:",
+                Text = "Select your TTS engine first, then click the hardware card matching your PC:",
                 FontSize = 13,
                 Foreground = textLight,
                 Margin = new Thickness(0, 4, 0, 0)
@@ -70,7 +85,73 @@ namespace LotroTtsGui
             Grid.SetRow(headerStack, 0);
             mainGrid.Children.Add(headerStack);
 
-            // 1. NVIDIA Option
+            // 1. Engine & conditional Qwen3 Model selector bar
+            var engineCard = new Border
+            {
+                Background = bgCard,
+                BorderBrush = borderBrush,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(6),
+                Padding = new Thickness(12, 10),
+                Margin = new Thickness(0, 0, 0, 12)
+            };
+            var engineStack = new StackPanel { Spacing = 8 };
+
+            var engRow = new StackPanel { Spacing = 4 };
+            engRow.Children.Add(new TextBlock
+            {
+                Text = "TTS Engine:",
+                FontSize = 11.5,
+                Foreground = textMuted
+            });
+            cmbEngine = new ComboBox
+            {
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                FontSize = 12.5,
+                ItemsSource = new[]
+                {
+                    "omnivoice — OmniVoice (Highest Quality — NVIDIA / Low-End GPU / AMD ROCm / CPU)",
+                    "qwen3 — Qwen3-TTS (Fast & Lightweight — Low-End GPU / AMD & Intel Vulkan / CPU)"
+                },
+                SelectedIndex = SelectedEngine == "qwen3" ? 1 : 0
+            };
+            engRow.Children.Add(cmbEngine);
+            engineStack.Children.Add(engRow);
+
+            pnlQwenModel = new StackPanel
+            {
+                Spacing = 4,
+                IsVisible = SelectedEngine == "qwen3"
+            };
+            pnlQwenModel.Children.Add(new TextBlock
+            {
+                Text = "Qwen3-TTS Model Size:",
+                FontSize = 11.5,
+                Foreground = textMuted
+            });
+            cmbQwenModel = new ComboBox
+            {
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                FontSize = 12.5,
+                ItemsSource = new[]
+                {
+                    "0.6b — 0.6B Base (~1.9 GB, fastest — Recommended for Low-End GPU & CPU)",
+                    "1.7b — 1.7B Base (~2.6 GB, higher quality)"
+                },
+                SelectedIndex = SelectedModel == "1.7b" ? 1 : 0
+            };
+            cmbQwenModel.SelectionChanged += (s, e) =>
+            {
+                SelectedModel = cmbQwenModel.SelectedIndex == 1 ? "1.7b" : "0.6b";
+            };
+            pnlQwenModel.Children.Add(cmbQwenModel);
+            engineStack.Children.Add(pnlQwenModel);
+
+            engineCard.Child = engineStack;
+            Grid.SetRow(engineCard, 1);
+            mainGrid.Children.Add(engineCard);
+
+            // 2. NVIDIA Option
             string nvidiaTitle;
             string nvidiaDesc;
             string selectedNvidiaMode = "nvidia";
@@ -80,20 +161,20 @@ namespace LotroTtsGui
                 if (gpu.isBlackwell)
                 {
                     nvidiaTitle = $"NVIDIA GPU (CUDA 13.0) — Detected: {gpu.name}";
-                    nvidiaDesc = $"Blackwell architecture (sm_120) detected.\nAutomatically selects PyTorch CUDA 13.0 (cu130) build for native sm_120 hardware acceleration.";
+                    nvidiaDesc = "Blackwell architecture (sm_120) detected.\nNative CUDA 13 acceleration (also supports Low-End GPU <= 6 GB VRAM mode).";
                     selectedNvidiaMode = "cu130";
                 }
                 else
                 {
-                    nvidiaTitle = $"NVIDIA GPU (CUDA 12.6) — Detected: {gpu.name}";
-                    nvidiaDesc = $"For GeForce RTX (2000 / 3000 / 4000) and GTX 1600 Series.\nFastest synthesis speed with dedicated Tensor Cores and FP16 acceleration.";
+                    nvidiaTitle = $"NVIDIA GPU (CUDA 12) — Detected: {gpu.name}";
+                    nvidiaDesc = "For GeForce RTX (2000 / 3000 / 4000) and GTX 1600 Series.\nFastest synthesis speed (Low-End GPU <= 6 GB VRAM mode supported for both engines).";
                     selectedNvidiaMode = "cu126";
                 }
             }
             else
             {
-                nvidiaTitle = "NVIDIA GPU (CUDA 12.6 / 13.0) — Auto-Detects Architecture";
-                nvidiaDesc = "For GeForce RTX (2000 / 3000 / 4000 / 5000) and GTX 1600 Series.\nAutomatically detects Blackwell sm_120 (RTX 50xx) or earlier generation.";
+                nvidiaTitle = "NVIDIA GPU (CUDA 12 / 13) — Auto-Detects Architecture";
+                nvidiaDesc = "For GeForce RTX (2000–5000) and GTX 1600 Series.\nAutomatically detects Blackwell sm_120 (RTX 50xx) or earlier generation.";
             }
 
             var cardNvidia = CreateOptionCard(
@@ -103,36 +184,32 @@ namespace LotroTtsGui
                 null,
                 () => SelectAndClose(selectedNvidiaMode)
             );
-            Grid.SetRow(cardNvidia, 1);
+            Grid.SetRow(cardNvidia, 2);
             mainGrid.Children.Add(cardNvidia);
 
-            // 2. AMD Option
-            string amdTitle = gpu.isAmd
-                ? $"AMD GPU (ROCm 6.x / 10.x) — Detected: {gpu.name}"
-                : "AMD GPU (ROCm 6.x / 10.x)";
-
-            var cardAmd = CreateOptionCard(
-                amdTitle,
+            // 3. AMD / Vulkan Option (adapts dynamically to OmniVoice ROCm vs Qwen3 Vulkan)
+            var amdCardTuple = CreateDynamicOptionCard(
                 redAmd,
-                "For modern Radeon RX 7000 / 9000 Series (RDNA 3/4) & Ryzen 700M / 800M APUs (780M, 890M).\nUnsupported APUs/iGPUs automatically fall back to CPU at runtime if ROCm kernels are missing.",
-                "Important: Older AMD GPUs (Radeon RX 5000 / 6000 Series) are not supported by Windows ROCm.\nPlease select 'CPU Mode' instead!",
-                () => SelectAndClose("amd")
+                () => SelectAndClose(SelectedEngine == "qwen3" ? "vulkan" : "amd")
             );
-            Grid.SetRow(cardAmd, 2);
-            mainGrid.Children.Add(cardAmd);
+            lblAmdTitle = amdCardTuple.title;
+            lblAmdDesc = amdCardTuple.desc;
+            lblAmdWarn = amdCardTuple.warn;
+            Grid.SetRow(amdCardTuple.card, 3);
+            mainGrid.Children.Add(amdCardTuple.card);
 
-            // 3. CPU Option
-            var cardCpu = CreateOptionCard(
-                "CPU Mode (Universal Compatibility)",
+            // 4. CPU Option
+            var cpuCardTuple = CreateDynamicOptionCard(
                 Brushes.White,
-                "Runs on any system (Intel Core, AMD Ryzen, older GPUs without ROCm).\nHighly optimized with multi-threading and AVX2/AVX-512 instructions.",
-                null,
                 () => SelectAndClose("cpu")
             );
-            Grid.SetRow(cardCpu, 3);
-            mainGrid.Children.Add(cardCpu);
+            cpuCardTuple.title.Text = "CPU Mode (Universal Compatibility)";
+            lblCpuDesc = cpuCardTuple.desc;
+            cpuCardTuple.warn.IsVisible = false;
+            Grid.SetRow(cpuCardTuple.card, 4);
+            mainGrid.Children.Add(cpuCardTuple.card);
 
-            // 4. Cancel Button
+            // 5. Cancel Button
             var btnCancel = new Button
             {
                 Content = "Cancel",
@@ -145,13 +222,71 @@ namespace LotroTtsGui
                 BorderBrush = borderBrush,
                 BorderThickness = new Thickness(1),
                 Cursor = new Cursor(StandardCursorType.Hand),
-                Margin = new Thickness(0, 16, 0, 0)
+                Margin = new Thickness(0, 10, 0, 0)
             };
             btnCancel.Click += (s, e) => { SelectedMode = null; Close(); };
-            Grid.SetRow(btnCancel, 4);
+            Grid.SetRow(btnCancel, 5);
             mainGrid.Children.Add(btnCancel);
 
+            cmbEngine.SelectionChanged += (s, e) =>
+            {
+                SelectedEngine = cmbEngine.SelectedIndex == 1 ? "qwen3" : "omnivoice";
+                pnlQwenModel.IsVisible = SelectedEngine == "qwen3";
+                UpdateDynamicCardLabels();
+            };
+
+            UpdateDynamicCardLabels();
             Content = mainGrid;
+        }
+
+        private void UpdateDynamicCardLabels()
+        {
+            bool isQwen = SelectedEngine == "qwen3";
+            if (isQwen)
+            {
+                lblAmdTitle.Text = detectedGpu.isAmd
+                    ? $"AMD / Intel GPU (Vulkan) — Detected: {detectedGpu.name}"
+                    : "AMD / Intel GPU (Vulkan — Universal GPU Acceleration)";
+                lblAmdDesc.Text = "Works on nearly all AMD Radeon (RX 5000 / 6000 / 7000 / 9000), Intel Arc & modern integrated GPUs via Vulkan.\nFast GPU acceleration without extra driver setup!";
+                lblAmdWarn.IsVisible = false;
+                lblCpuDesc.Text = "Runs Qwen3-TTS on any CPU (Intel Core / AMD Ryzen) with low memory usage.\nRecommended with the 0.6B model for fast CPU voiceover.";
+            }
+            else
+            {
+                lblAmdTitle.Text = detectedGpu.isAmd
+                    ? $"AMD GPU (ROCm 6.x / 10.x) — Detected: {detectedGpu.name}"
+                    : "AMD GPU (ROCm 6.x / 10.x)";
+                lblAmdDesc.Text = "For modern Radeon RX 7000 / 9000 Series (RDNA 3/4) & Ryzen 700M / 800M APUs (780M, 890M).\nUnsupported APUs/iGPUs automatically fall back to CPU at runtime if ROCm kernels are missing.";
+                lblAmdWarn.Text = "Tip: For older AMD GPUs (RX 5000 / 6000) or Intel Arc, switch Engine above to 'Qwen3-TTS' and choose Vulkan!";
+                lblAmdWarn.IsVisible = true;
+                lblCpuDesc.Text = "Runs OmniVoice on any CPU (Intel Core, AMD Ryzen, older GPUs without ROCm).\nTip: For faster CPU performance, you can also switch Engine above to 'Qwen3-TTS' (0.6B).";
+            }
+        }
+
+        private (Border card, TextBlock title, TextBlock desc, TextBlock warn) CreateDynamicOptionCard(IBrush titleBrush, Action onClick)
+        {
+            var card = new Border
+            {
+                Background = bgCard,
+                BorderBrush = borderBrush,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(6),
+                Padding = new Thickness(14, 12),
+                Margin = new Thickness(0, 0, 0, 10),
+                Cursor = new Cursor(StandardCursorType.Hand)
+            };
+            var stack = new StackPanel { Spacing = 4 };
+            var lblT = new TextBlock { FontSize = 14, FontWeight = FontWeight.Bold, Foreground = titleBrush, TextWrapping = TextWrapping.Wrap };
+            var lblD = new TextBlock { FontSize = 12, Foreground = textMuted, TextWrapping = TextWrapping.Wrap };
+            var lblW = new TextBlock { FontSize = 11.5, FontWeight = FontWeight.SemiBold, Foreground = amberWarn, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 3, 0, 0) };
+            stack.Children.Add(lblT);
+            stack.Children.Add(lblD);
+            stack.Children.Add(lblW);
+            card.Child = stack;
+            card.PointerEntered += (s, e) => { card.Background = bgCardHover; card.BorderBrush = goldAccent; };
+            card.PointerExited += (s, e) => { card.Background = bgCard; card.BorderBrush = borderBrush; };
+            card.PointerPressed += (s, e) => onClick();
+            return (card, lblT, lblD, lblW);
         }
 
         private static (string name, double computeCap, bool isBlackwell, bool isNvidia, bool isAmd) DetectGpuHardware()

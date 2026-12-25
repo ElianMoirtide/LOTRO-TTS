@@ -386,7 +386,7 @@ if exist ""%~3\python\win64"" (
 :: 2. Robocopy files into base directory (excluding runtime, user cache, user db, custom overrides, logs)
 if exist ""%~2\src\npc\npc_races_custom.json"" copy /y ""%~2\src\npc\npc_races_custom.json"" ""%~2\_custom_npc.tmp"" >nul
 if exist ""%~2\data\pronunciation_custom.json"" copy /y ""%~2\data\pronunciation_custom.json"" ""%~2\_custom_pron.tmp"" >nul
-robocopy ""%~3"" ""%~2"" /E /XD python cache logs .git scratch _update_temp /XF config.json lotro.db translation_cache.db *.db-wal *.db-shm *.db-journal npc_races_custom.json pronunciation_custom.json *.log /R:5 /W:1 >nul
+robocopy ""%~3"" ""%~2"" /E /XD python engine models cache logs .git scratch _update_temp /XF config.json lotro.db translation_cache.db *.db-wal *.db-shm *.db-journal npc_races_custom.json pronunciation_custom.json *.log /R:5 /W:1 >nul
 if exist ""%~2\_custom_npc.tmp"" move /y ""%~2\_custom_npc.tmp"" ""%~2\src\npc\npc_races_custom.json"" >nul
 if exist ""%~2\_custom_pron.tmp"" move /y ""%~2\_custom_pron.tmp"" ""%~2\data\pronunciation_custom.json"" >nul
 
@@ -458,7 +458,7 @@ fi
 if [ -f ""$BASE_DIR/data/translation_cache.db"" ]; then
     cp -f ""$BASE_DIR/data/translation_cache.db"" ""$BASE_DIR/_translation_cache.tmp""
 fi
-find ""$PAYLOAD_DIR"" -mindepth 1 -maxdepth 1 ! -name 'python' ! -name 'cache' ! -name 'config.json' ! -name 'lotro.db' ! -name 'translation_cache.db' ! -name '.git' ! -name 'logs' -exec cp -rf {{}} ""$BASE_DIR""/ \;
+find ""$PAYLOAD_DIR"" -mindepth 1 -maxdepth 1 ! -name 'python' ! -name 'engine' ! -name 'models' ! -name 'cache' ! -name 'config.json' ! -name 'lotro.db' ! -name 'translation_cache.db' ! -name '.git' ! -name 'logs' -exec cp -rf {{}} ""$BASE_DIR""/ \;
 if [ -f ""$BASE_DIR/_custom_npc.tmp"" ]; then
     mkdir -p ""$BASE_DIR/src/npc""
     mv -f ""$BASE_DIR/_custom_npc.tmp"" ""$BASE_DIR/src/npc/npc_races_custom.json""

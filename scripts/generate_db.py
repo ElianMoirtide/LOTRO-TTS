@@ -24,7 +24,7 @@ from pathlib import Path
 
 # Bump whenever database schema or voice assignment semantics break compatibility with older DB builds
 DB_SCHEMA_VERSION = 3
-DEFAULT_APP_VERSION = "v2.0-rc10"
+DEFAULT_APP_VERSION = "v2.0-rc11"
 
 # Add scripts directory to sys.path for embedded Python
 scripts_dir = Path(__file__).resolve().parent

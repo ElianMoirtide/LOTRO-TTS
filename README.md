@@ -82,7 +82,10 @@ Simply launch the single-file GUI executable for your platform:
    - **Step 2 (TTS Environment)**: Prompts you to choose your compute backend (**NVIDIA GPU**, **AMD GPU**, or **CPU Mode**), and installs PyTorch, OmniVoice, sounddevice, and RapidOCR into `python/win64` (Windows) or `python/linux64` (Linux).
    - **Step 3 (Quest Database)**: Automatically generates `data/lotro.db` (including a searchable index of dialogue openings) and starts the background service!
 
-*In-Game Tip: Enable the plugin in LOTRO via the **Plugin Manager** at character selection or by typing `/plugins load tts` in chat.*
+*In-Game Tip: Enable the plugin in LOTRO via the **Plugin Manager** at character selection or load it via chat (command depends on your LOTRO client language):*
+- **EN:** `/plugins load TTS` *(refresh if installed while running: `/plugins refresh`)*
+- **DE:** `/zusatzmodule laden TTS` *(refresh: `/zusatzmodule aktualisieren`)*
+- **FR:** `/extensions charger TTS` *(refresh: `/extensions rafraîchir`)*
 
 ---
 

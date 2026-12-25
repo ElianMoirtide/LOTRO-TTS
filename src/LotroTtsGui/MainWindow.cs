@@ -24,7 +24,7 @@ namespace LotroTtsGui
     public class MainWindow : Window
     {
         private const int RequiredQuestSchema = 3;
-        public const string AppVersion = "v2.0-rc10";
+        public const string AppVersion = "v2.0-rc11";
 
         private readonly string baseDir;
         private string pythonExe;
@@ -46,6 +46,9 @@ namespace LotroTtsGui
         private ComboBox cmbClientLang = null!;
         private ComboBox cmbTtsLang = null!;
         private ComboBox cmbComputeMode = null!;
+        private ComboBox cmbTtsEngine = null!;
+        private StackPanel pnlQwenModel = null!;
+        private ComboBox cmbQwenModel = null!;
         private Slider sliderVolume = null!;
         private TextBlock lblVolumeTitle = null!;
         private volatile int currentVolume = 80;
@@ -84,6 +87,7 @@ namespace LotroTtsGui
         private Button btnUpdateBadge = null!;
         private CheckBox chkIncludePrereleases = null!;
         private bool includePrereleases = false;
+        private bool dismissedQwen3Notice = false;
         private UpdateInfo? latestUpdateInfo = null;
         private bool isCheckingUpdates = false;
 
@@ -220,10 +224,15 @@ namespace LotroTtsGui
                 });
             });
 
-            // Background update check after UI is loaded
+            // Background update check & one-time Qwen3 engine notice after UI is loaded
             this.Loaded += async (s, e) =>
             {
-                await Task.Delay(1000);
+                if (!dismissedQwen3Notice)
+                {
+                    await Task.Delay(350);
+                    await ShowQwen3NoticeDialogAsync();
+                }
+                await Task.Delay(700);
                 await RunUpdateCheckAsync(silent: true);
             };
         }
@@ -346,7 +355,7 @@ namespace LotroTtsGui
 
             var settingsPanel = new Grid
             {
-                RowDefinitions = new RowDefinitions("Auto,Auto,Auto,Auto")
+                RowDefinitions = new RowDefinitions("Auto,Auto,Auto,Auto,Auto")
             };
 
             // Row 0: 4 dropdowns & volume slider
@@ -380,7 +389,7 @@ namespace LotroTtsGui
                 SaveConfig();
             };
 
-            // Dropdown 3: Compute Mode
+            // Dropdown 3: Compute Mode (Vulkan entry is dynamically shown only when Qwen3-TTS is selected)
             cmbComputeMode = CreateDropdown(row0Grid, 0, 4, "Compute Mode:", new[]
             {
                 "auto — Auto (GPU / Low-End / CPU)",
@@ -445,7 +454,89 @@ namespace LotroTtsGui
             Grid.SetRow(row0Grid, 0);
             settingsPanel.Children.Add(row0Grid);
 
-            // Row 1: Middle Mouse trigger checkbox
+            // Row 1: TTS Engine selector + conditional Qwen3 Model selector (hidden unless Qwen3 is active)
+            var engineRowPanel = new WrapPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Margin = new Thickness(0, 8, 0, 0),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+
+            var engineSubPanel = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 8,
+                Margin = new Thickness(0, 0, 14, 0),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            engineSubPanel.Children.Add(new TextBlock
+            {
+                Text = "TTS Engine:",
+                FontSize = 11.5,
+                Foreground = textMuted,
+                VerticalAlignment = VerticalAlignment.Center
+            });
+            cmbTtsEngine = new ComboBox
+            {
+                Width = 290,
+                FontSize = 12,
+                VerticalAlignment = VerticalAlignment.Center,
+                ItemsSource = new[]
+                {
+                    "omnivoice — OmniVoice (Quality)",
+                    "qwen3 — Qwen3-TTS (Fast / Low-End / Vulkan / CPU)"
+                },
+                SelectedIndex = 0
+            };
+            cmbTtsEngine.SelectionChanged += (s, e) =>
+            {
+                bool isQwen = GetSelectedCode(cmbTtsEngine, "omnivoice") == "qwen3";
+                if (pnlQwenModel != null) pnlQwenModel.IsVisible = isQwen;
+                UpdateComputeModeItems(isQwen);
+                SaveConfig();
+                RefreshSystemStatus(checkDbAsync: false);
+            };
+            engineSubPanel.Children.Add(cmbTtsEngine);
+            engineRowPanel.Children.Add(engineSubPanel);
+
+            pnlQwenModel = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 8,
+                IsVisible = false,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            pnlQwenModel.Children.Add(new TextBlock
+            {
+                Text = "Qwen3 Model:",
+                FontSize = 11.5,
+                Foreground = textMuted,
+                VerticalAlignment = VerticalAlignment.Center
+            });
+            cmbQwenModel = new ComboBox
+            {
+                Width = 210,
+                FontSize = 12,
+                VerticalAlignment = VerticalAlignment.Center,
+                ItemsSource = new[]
+                {
+                    "0.6b — 0.6B (Fast / Low-VRAM)",
+                    "1.7b — 1.7B (Higher Quality)"
+                },
+                SelectedIndex = 0
+            };
+            cmbQwenModel.SelectionChanged += (s, e) =>
+            {
+                SaveConfig();
+                RefreshSystemStatus(checkDbAsync: false);
+            };
+            pnlQwenModel.Children.Add(cmbQwenModel);
+            engineRowPanel.Children.Add(pnlQwenModel);
+
+            Grid.SetRow(engineRowPanel, 1);
+            settingsPanel.Children.Add(engineRowPanel);
+
+            // Row 2: Middle Mouse trigger checkbox
             chkMiddleMouse = new CheckBox
             {
                 Content = new TextBlock
@@ -459,7 +550,7 @@ namespace LotroTtsGui
                 Margin = new Thickness(0, 6, 0, 0)
             };
             chkMiddleMouse.IsCheckedChanged += (s, e) => SaveConfig();
-            Grid.SetRow(chkMiddleMouse, 1);
+            Grid.SetRow(chkMiddleMouse, 2);
             settingsPanel.Children.Add(chkMiddleMouse);
 
             // Row 2: Narrator Mode Controls (left) + Speech Speed Slider (right)
@@ -559,7 +650,7 @@ namespace LotroTtsGui
             Grid.SetColumn(speedPanel, 2);
             row2Grid.Children.Add(speedPanel);
 
-            Grid.SetRow(row2Grid, 2);
+            Grid.SetRow(row2Grid, 3);
             settingsPanel.Children.Add(row2Grid);
 
             // Row 3: Queue Mode + Audio Ducking Controls (left) + LOTRO Ducking Level Slider (right)
@@ -675,7 +766,7 @@ namespace LotroTtsGui
             Grid.SetColumn(duckPanel, 2);
             row3Grid.Children.Add(duckPanel);
 
-            Grid.SetRow(row3Grid, 3);
+            Grid.SetRow(row3Grid, 4);
             settingsPanel.Children.Add(row3Grid);
 
             Grid.SetColumn(settingsPanel, 0);
@@ -1134,13 +1225,30 @@ namespace LotroTtsGui
                     if (root.TryGetProperty("tts_lang", out var t))
                         SelectByPrefix(cmbTtsLang, t.GetString()?.ToLowerInvariant() ?? "de");
 
+                    string savedComputeMode = "auto";
                     if (root.TryGetProperty("compute_mode", out var cm))
                     {
-                        string cmCode = (cm.GetString() ?? "auto").Trim().ToLowerInvariant();
-                        if (cmCode is "low_vram" or "low-vram" or "low_gpu" or "low-end" or "low_end")
-                            cmCode = "low-gpu";
-                        SelectByPrefix(cmbComputeMode, cmCode);
+                        savedComputeMode = (cm.GetString() ?? "auto").Trim().ToLowerInvariant();
+                        if (savedComputeMode is "low_vram" or "low-vram" or "low_gpu" or "low-end" or "low_end")
+                            savedComputeMode = "low-gpu";
                     }
+
+                    if (root.TryGetProperty("tts_engine", out var te))
+                    {
+                        string engCode = (te.GetString() ?? "omnivoice").Trim().ToLowerInvariant();
+                        SelectByPrefix(cmbTtsEngine, engCode.StartsWith("qwen") ? "qwen3" : "omnivoice");
+                    }
+                    if (root.TryGetProperty("qwen_model", out var qmProp))
+                    {
+                        string qmCode = (qmProp.GetString() ?? "0.6b").Trim().ToLowerInvariant();
+                        SelectByPrefix(cmbQwenModel, qmCode.Contains("1.7") ? "1.7b" : "0.6b");
+                    }
+                    bool isQwenLoaded = GetSelectedCode(cmbTtsEngine, "omnivoice") == "qwen3";
+                    if (pnlQwenModel != null)
+                    {
+                        pnlQwenModel.IsVisible = isQwenLoaded;
+                    }
+                    UpdateComputeModeItems(isQwenLoaded, savedComputeMode);
 
                     if (root.TryGetProperty("volume", out var v) && v.TryGetInt32(out int vol))
                     {
@@ -1217,6 +1325,11 @@ namespace LotroTtsGui
                     {
                         includePrereleases = ip.GetBoolean();
                         if (chkIncludePrereleases != null) chkIncludePrereleases.IsChecked = includePrereleases;
+                    }
+
+                    if (root.TryGetProperty("dismissed_qwen3_notice", out var dqn) && (dqn.ValueKind == JsonValueKind.True || dqn.ValueKind == JsonValueKind.False))
+                    {
+                        dismissedQwen3Notice = dqn.GetBoolean();
                     }
 
                     if (root.TryGetProperty("report_endpoint", out var reProp) && reProp.ValueKind == JsonValueKind.String)
@@ -1324,6 +1437,8 @@ namespace LotroTtsGui
                 string gameLang = GetSelectedCode(cmbClientLang, "de");
                 string ttsLang = GetSelectedCode(cmbTtsLang, "de");
                 string computeMode = GetSelectedCode(cmbComputeMode, "auto");
+                string ttsEngine = GetSelectedCode(cmbTtsEngine, "omnivoice");
+                string qwenModel = GetSelectedCode(cmbQwenModel, "0.6b");
                 int volume = (int)sliderVolume.Value;
                 int speechSpeed = Math.Clamp((int)(Math.Round(sliderSpeed.Value / 5.0) * 5), 75, 135);
                 bool middleMouse = chkMiddleMouse?.IsChecked ?? true;
@@ -1354,6 +1469,8 @@ namespace LotroTtsGui
                     ["game_lang"] = gameLang,
                     ["tts_lang"] = ttsLang,
                     ["compute_mode"] = computeMode,
+                    ["tts_engine"] = ttsEngine,
+                    ["qwen_model"] = qwenModel,
                     ["volume"] = volume,
                     ["speech_speed"] = speechSpeed,
                     ["paragraph_pause_ms"] = paragraphPauseMs,
@@ -1367,6 +1484,7 @@ namespace LotroTtsGui
                     ["narrator_mode"] = narratorMode,
                     ["narrator_voice"] = narratorVoice,
                     ["include_prereleases"] = includePrereleases,
+                    ["dismissed_qwen3_notice"] = dismissedQwen3Notice,
                     ["window_width"] = (int)Math.Round(savedNormalWidth),
                     ["window_height"] = (int)Math.Round(savedNormalHeight),
                     ["window_maximized"] = savedIsMaximized
@@ -1433,11 +1551,71 @@ namespace LotroTtsGui
             }
         }
 
+        private bool IsQwen3EnvironmentReady(string modelSize)
+        {
+            string engineDir = Path.Combine(baseDir, "engine", "audiocpp");
+            if (!Directory.Exists(engineDir))
+                return false;
+            string serverExe = OperatingSystem.IsWindows() ? "audiocpp_server.exe" : "audiocpp_server";
+            bool hasServer = File.Exists(Path.Combine(engineDir, serverExe))
+                || Directory.GetFiles(engineDir, serverExe, SearchOption.AllDirectories).Length > 0;
+            if (!hasServer)
+                return false;
+
+            string modelsDir = Path.Combine(baseDir, "models", "qwen3-tts");
+            if (!Directory.Exists(modelsDir))
+                return false;
+            string needle = (modelSize ?? "0.6b").Contains("1.7") ? "1.7b" : "0.6b";
+            bool hasGguf = false;
+            foreach (string f in Directory.GetFiles(modelsDir, "*.gguf"))
+            {
+                if (Path.GetFileName(f).Contains(needle, StringComparison.OrdinalIgnoreCase)
+                    && new FileInfo(f).Length > 100L * 1024 * 1024)
+                {
+                    hasGguf = true;
+                    break;
+                }
+            }
+            if (!hasGguf) return false;
+
+            if (OperatingSystem.IsWindows())
+            {
+                string pyWinDir = Path.Combine(baseDir, "python", "win64");
+                string sp = Path.Combine(pyWinDir, "Lib", "site-packages");
+                bool pkgs = File.Exists(pythonExe)
+                    && Directory.Exists(Path.Combine(sp, "numpy"))
+                    && (File.Exists(Path.Combine(sp, "soundfile.py")) || Directory.Exists(Path.Combine(sp, "soundfile")));
+                return pkgs && EnsureEmbeddedPythonSiteEnabled(pyWinDir);
+            }
+            else
+            {
+                string linPy = Path.Combine(baseDir, "python", "linux64", "bin", "python3");
+                if (!File.Exists(linPy)) return false;
+                string libDir = Path.Combine(baseDir, "python", "linux64", "lib");
+                if (!Directory.Exists(libDir)) return false;
+                foreach (var d in Directory.GetDirectories(libDir, "python3*"))
+                {
+                    string sp = Path.Combine(d, "site-packages");
+                    if (Directory.Exists(Path.Combine(sp, "numpy"))
+                        && (File.Exists(Path.Combine(sp, "soundfile.py")) || Directory.Exists(Path.Combine(sp, "soundfile"))))
+                        return true;
+                }
+                return false;
+            }
+        }
+
         private bool IsAiEnvironmentReady()
         {
             string incompleteMarker = Path.Combine(baseDir, "python", ".setup_incomplete");
             if (File.Exists(incompleteMarker))
                 return false;
+
+            string activeEngine = cmbTtsEngine != null ? GetSelectedCode(cmbTtsEngine, "omnivoice") : "omnivoice";
+            if (activeEngine == "qwen3")
+            {
+                string qModel = cmbQwenModel != null ? GetSelectedCode(cmbQwenModel, "0.6b") : "0.6b";
+                return IsQwen3EnvironmentReady(qModel);
+            }
 
             if (OperatingSystem.IsWindows())
             {
@@ -1729,29 +1907,55 @@ namespace LotroTtsGui
         {
             Dispatcher.UIThread.Post(() =>
             {
+                string activeEngine = cmbTtsEngine != null ? GetSelectedCode(cmbTtsEngine, "omnivoice") : "omnivoice";
+                string qModel = cmbQwenModel != null ? GetSelectedCode(cmbQwenModel, "0.6b") : "0.6b";
                 if (IsAiEnvironmentReady())
                 {
                     string hw = "CPU";
-                    if (OperatingSystem.IsWindows())
+                    if (activeEngine == "qwen3")
                     {
-                        string torchLib = Path.Combine(baseDir, "python", "win64", "Lib", "site-packages", "torch", "lib");
-                        if (File.Exists(Path.Combine(torchLib, "amdhip64.dll")) || File.Exists(Path.Combine(torchLib, "torch_hip.dll")))
-                            hw = "AMD ROCm";
-                        else if (File.Exists(Path.Combine(torchLib, "torch_cuda.dll")))
-                            hw = "NVIDIA CUDA";
+                        string engineDir = Path.Combine(baseDir, "engine", "audiocpp");
+                        if (Directory.Exists(engineDir))
+                        {
+                            var files = Directory.GetFiles(engineDir, "*", SearchOption.AllDirectories);
+                            bool hasCuda = Array.Exists(files, f =>
+                            {
+                                string n = Path.GetFileName(f).ToLowerInvariant();
+                                return n.Contains("ggml-cuda") || n.Contains("cudart");
+                            });
+                            bool hasVulkan = Array.Exists(files, f =>
+                                Path.GetFileName(f).ToLowerInvariant().Contains("ggml-vulkan"));
+                            if (hasCuda) hw = $"Qwen3 {qModel.ToUpperInvariant()} (CUDA)";
+                            else if (hasVulkan) hw = $"Qwen3 {qModel.ToUpperInvariant()} (Vulkan)";
+                            else hw = $"Qwen3 {qModel.ToUpperInvariant()} (CPU)";
+                        }
                     }
                     else
                     {
-                        string linLib = Path.Combine(baseDir, "python", "linux64", "lib");
-                        if (Directory.Exists(linLib))
+                        if (OperatingSystem.IsWindows())
                         {
-                            foreach (var pydir in Directory.GetDirectories(linLib, "python3*"))
+                            string torchLib = Path.Combine(baseDir, "python", "win64", "Lib", "site-packages", "torch", "lib");
+                            if (File.Exists(Path.Combine(torchLib, "amdhip64.dll")) || File.Exists(Path.Combine(torchLib, "torch_hip.dll")))
+                                hw = "OmniVoice (AMD ROCm)";
+                            else if (File.Exists(Path.Combine(torchLib, "torch_cuda.dll")))
+                                hw = "OmniVoice (NVIDIA CUDA)";
+                            else
+                                hw = "OmniVoice (CPU)";
+                        }
+                        else
+                        {
+                            string linLib = Path.Combine(baseDir, "python", "linux64", "lib");
+                            hw = "OmniVoice (CPU)";
+                            if (Directory.Exists(linLib))
                             {
-                                string tLib = Path.Combine(pydir, "site-packages", "torch", "lib");
-                                if (Directory.Exists(tLib))
+                                foreach (var pydir in Directory.GetDirectories(linLib, "python3*"))
                                 {
-                                    if (File.Exists(Path.Combine(tLib, "libtorch_hip.so"))) hw = "AMD ROCm";
-                                    else if (File.Exists(Path.Combine(tLib, "libtorch_cuda.so"))) hw = "NVIDIA CUDA";
+                                    string tLib = Path.Combine(pydir, "site-packages", "torch", "lib");
+                                    if (Directory.Exists(tLib))
+                                    {
+                                        if (File.Exists(Path.Combine(tLib, "libtorch_hip.so"))) hw = "OmniVoice (AMD ROCm)";
+                                        else if (File.Exists(Path.Combine(tLib, "libtorch_cuda.so"))) hw = "OmniVoice (NVIDIA CUDA)";
+                                    }
                                 }
                             }
                         }
@@ -1772,6 +1976,7 @@ namespace LotroTtsGui
                 else
                 {
                     string incompleteMarker = Path.Combine(baseDir, "python", ".setup_incomplete");
+                    string engName = activeEngine == "qwen3" ? $"Qwen3 {qModel.ToUpperInvariant()}" : "OmniVoice";
                     if (File.Exists(incompleteMarker))
                     {
                         lblEnvStatus.Text = "Incomplete / Failed (Click Setup TTS)";
@@ -1779,7 +1984,7 @@ namespace LotroTtsGui
                     }
                     else
                     {
-                        lblEnvStatus.Text = "Not Installed (Click Setup TTS)";
+                        lblEnvStatus.Text = $"{engName} Not Installed (Click Setup TTS)";
                         lblEnvStatus.Foreground = amberWarn;
                     }
                 }
@@ -1847,6 +2052,8 @@ namespace LotroTtsGui
                 cmbClientLang.IsEnabled = enabled;
                 cmbTtsLang.IsEnabled = enabled;
                 cmbComputeMode.IsEnabled = enabled;
+                if (cmbTtsEngine != null) cmbTtsEngine.IsEnabled = enabled;
+                if (cmbQwenModel != null) cmbQwenModel.IsEnabled = enabled;
                 chkMiddleMouse.IsEnabled = enabled;
                 chkNarratorMode.IsEnabled = enabled;
                 cmbNarratorVoice.IsEnabled = enabled && (chkNarratorMode.IsChecked ?? false);
@@ -1962,11 +2169,20 @@ namespace LotroTtsGui
 
             if (!IsAiEnvironmentReady())
             {
-                var dlg = new SetupAiDialog();
+                string curEng = GetSelectedCode(cmbTtsEngine, "omnivoice");
+                string curMod = GetSelectedCode(cmbQwenModel, "0.6b");
+                var dlg = new SetupAiDialog(curEng, curMod);
                 await dlg.ShowDialog(this);
                 if (string.IsNullOrEmpty(dlg.SelectedMode)) return;
 
-                RunSequentialTasksAndStartService(dlg.SelectedMode, !IsDatabaseReady() || latestDbStatus?.NeedsRebuild == true);
+                SelectByPrefix(cmbTtsEngine, dlg.SelectedEngine);
+                SelectByPrefix(cmbQwenModel, dlg.SelectedModel);
+                bool isQwenSel = dlg.SelectedEngine == "qwen3";
+                if (pnlQwenModel != null) pnlQwenModel.IsVisible = isQwenSel;
+                UpdateComputeModeItems(isQwenSel);
+                SaveConfig();
+
+                RunSequentialTasksAndStartService(dlg.SelectedEngine, dlg.SelectedModel, dlg.SelectedMode, !IsDatabaseReady() || latestDbStatus?.NeedsRebuild == true);
                 return;
             }
 
@@ -1982,14 +2198,14 @@ namespace LotroTtsGui
 
             if (!IsDatabaseReady() || currentDbStatus.NeedsRebuild)
             {
-                RunSequentialTasksAndStartService(null, true);
+                RunSequentialTasksAndStartService(null, null, null, true);
                 return;
             }
 
             StartTtsServiceProcess();
         }
 
-        private void RunSequentialTasksAndStartService(string? setupMode, bool buildDb)
+        private void RunSequentialTasksAndStartService(string? setupEngine, string? setupModel, string? setupMode, bool buildDb)
         {
             isTaskRunning = true;
             SetButtonsEnabled(false);
@@ -2016,8 +2232,11 @@ namespace LotroTtsGui
 
                     if (!string.IsNullOrEmpty(setupMode))
                     {
-                        AppendLog($"\n>>> Running First-Time TTS Environment Setup ({setupMode.ToUpperInvariant()})...", goldAccent);
-                        int code = RunPythonBlocking($"-u \"scripts/setup_tts.py\" --mode {setupMode}");
+                        string eng = string.IsNullOrEmpty(setupEngine) ? "omnivoice" : setupEngine;
+                        string mod = string.IsNullOrEmpty(setupModel) ? "0.6b" : setupModel;
+                        string label = eng == "qwen3" ? $"QWEN3 {mod.ToUpperInvariant()} / {setupMode.ToUpperInvariant()}" : $"OMNIVOICE / {setupMode.ToUpperInvariant()}";
+                        AppendLog($"\n>>> Running First-Time TTS Environment Setup ({label})...", goldAccent);
+                        int code = RunPythonBlocking($"-u \"scripts/setup_tts.py\" --engine {eng} --model {mod} --mode {setupMode}");
                         RefreshSystemStatus();
                         if (code != 0)
                         {
@@ -2455,6 +2674,8 @@ namespace LotroTtsGui
             string clientLang = GetSelectedCode(cmbClientLang, "de");
             string ttsLang = GetSelectedCode(cmbTtsLang, "de");
             string mode = GetSelectedCode(cmbComputeMode, "auto");
+            string ttsEngine = GetSelectedCode(cmbTtsEngine, "omnivoice");
+            string qwenModel = GetSelectedCode(cmbQwenModel, "0.6b");
             int volume = (int)sliderVolume.Value;
             int speed = Math.Clamp((int)(Math.Round(sliderSpeed.Value / 5.0) * 5), 75, 135);
             bool useMouse = chkMiddleMouse.IsChecked ?? true;
@@ -2465,7 +2686,11 @@ namespace LotroTtsGui
             bool narratorMode = chkNarratorMode.IsChecked ?? false;
             string narratorVoice = GetSelectedVoiceId(cmbNarratorVoice, savedNarratorVoice);
 
-            string args = $"-u \"scripts/lotro_service.py\" --client-lang {clientLang} --tts-lang {ttsLang} --mode {mode} --volume {volume} --speed {speed} --paragraph-pause-ms {paragraphPauseMs} --stop-hotkey {stopHotkey} --replay-hotkey {replayArg} --skip-hotkey {skipArg} --emit-duck-events --gui-ipc" +
+            string engineArgs = ttsEngine == "qwen3"
+                ? $" --tts-engine qwen3 --qwen-model {qwenModel}"
+                : " --tts-engine omnivoice";
+
+            string args = $"-u \"scripts/lotro_service.py\" --client-lang {clientLang} --tts-lang {ttsLang} --mode {mode}{engineArgs} --volume {volume} --speed {speed} --paragraph-pause-ms {paragraphPauseMs} --stop-hotkey {stopHotkey} --replay-hotkey {replayArg} --skip-hotkey {skipArg} --emit-duck-events --gui-ipc" +
                           (qMode ? " --queue-mode" : "") +
                           (narratorMode ? $" --narrator-mode --narrator-voice {narratorVoice}" : "") +
                           (useMouse ? "" : " --no-mouse");
@@ -2476,8 +2701,9 @@ namespace LotroTtsGui
             string lotroDocsDir = Path.TrimEndingDirectorySeparator(LotroPathDetector.GetLotroDocumentsDir());
             args += $" --docs-dir \"{lotroDocsDir}\"";
 
+            string engineLabel = ttsEngine == "qwen3" ? $"Qwen3 {qwenModel.ToUpperInvariant()}" : "OmniVoice";
             AppendLog("\n======================================================================", goldAccent);
-            AppendLog($"Starting LOTRO-TTS Service [Client: {clientLang.ToUpperInvariant()} | TTS: {ttsLang.ToUpperInvariant()} | Mode: {mode.ToUpperInvariant()} | Vol: {volume}% | Speed: {speed}%]...", goldAccent);
+            AppendLog($"Starting LOTRO-TTS Service [Engine: {engineLabel} | Client: {clientLang.ToUpperInvariant()} | TTS: {ttsLang.ToUpperInvariant()} | Mode: {mode.ToUpperInvariant()} | Vol: {volume}% | Speed: {speed}%]...", goldAccent);
             string stopHint = (!qMode && useMouse) ? $"[{stopHotkey.ToUpperInvariant()}] or [MOUSE 3]" : $"[{stopHotkey.ToUpperInvariant()}]";
             string replayHint = !string.IsNullOrWhiteSpace(replayHotkey) && replayHotkey is not ("none" or "off" or "disabled")
                 ? $" | Replay: [{replayHotkey.ToUpperInvariant()}]"
@@ -2662,10 +2888,21 @@ namespace LotroTtsGui
         {
             if (isServiceRunning || isTaskRunning) return;
 
-            var dlg = new SetupAiDialog();
+            string curEng = GetSelectedCode(cmbTtsEngine, "omnivoice");
+            string curMod = GetSelectedCode(cmbQwenModel, "0.6b");
+            var dlg = new SetupAiDialog(curEng, curMod);
             await dlg.ShowDialog(this);
             if (string.IsNullOrEmpty(dlg.SelectedMode)) return;
+            string eng = dlg.SelectedEngine;
+            string mod = dlg.SelectedModel;
             string mode = dlg.SelectedMode;
+
+            SelectByPrefix(cmbTtsEngine, eng);
+            SelectByPrefix(cmbQwenModel, mod);
+            bool isQwenSetup = eng == "qwen3";
+            if (pnlQwenModel != null) pnlQwenModel.IsVisible = isQwenSetup;
+            UpdateComputeModeItems(isQwenSetup);
+            SaveConfig();
 
             if (!IsPluginInstalled() || IsPluginUpdateAvailable())
             {
@@ -2676,7 +2913,8 @@ namespace LotroTtsGui
             SetButtonsEnabled(false);
             btnStartStop.IsEnabled = false;
 
-            AppendLog($"\n>>> TTS Environment Setup ({mode.ToUpperInvariant()})...", goldAccent);
+            string label = eng == "qwen3" ? $"QWEN3 {mod.ToUpperInvariant()} / {mode.ToUpperInvariant()}" : $"OMNIVOICE / {mode.ToUpperInvariant()}";
+            AppendLog($"\n>>> TTS Environment Setup ({label})...", goldAccent);
             ThreadPool.QueueUserWorkItem(_ =>
             {
                 if (OperatingSystem.IsLinux() && !File.Exists(pythonExe))
@@ -2694,7 +2932,7 @@ namespace LotroTtsGui
                     }
                 }
 
-                int code = RunPythonBlocking($"-u \"scripts/setup_tts.py\" --mode {mode}");
+                int code = RunPythonBlocking($"-u \"scripts/setup_tts.py\" --engine {eng} --model {mod} --mode {mode}");
                 if (code == 0 && !IsDatabaseReady())
                 {
                     AppendLog("\n>>> Building SQLite Quest Database (data/lotro.db)...", goldAccent);
@@ -2741,6 +2979,8 @@ namespace LotroTtsGui
             SaveConfig();
             string ttsLang = GetSelectedCode(cmbTtsLang, "de");
             string mode = GetSelectedCode(cmbComputeMode, "auto");
+            string ttsEngine = GetSelectedCode(cmbTtsEngine, "omnivoice");
+            string qwenModel = GetSelectedCode(cmbQwenModel, "0.6b");
             int volume = (int)sliderVolume.Value;
             int speed = Math.Clamp((int)(Math.Round(sliderSpeed.Value / 5.0) * 5), 75, 135);
             string sampleText = "Die Welt ist im Wandel. Ich spüre es im Wasser, ich spüre es in der Erde.";
@@ -2750,8 +2990,158 @@ namespace LotroTtsGui
             else if (ttsLang == "it") sampleText = "Il mondo è cambiato. Lo sento nell'acqua, lo sento nella terra.";
             else if (ttsLang == "nl") sampleText = "De wereld is veranderd. Ik voel het in het water, ik voel het in de aarde.";
 
-            string args = $"-u \"scripts/tts_speaker.py\" --npc \"Galadriel\" --lang {ttsLang} --device {mode} --volume {volume} --speed {speed} --emit-voice-meta --text \"{sampleText}\"";
-            RunBackgroundToolTask($"Testing TTS Voice Output (Galadriel / {ttsLang.ToUpperInvariant()} / Mode: {mode.ToUpperInvariant()} / Vol: {volume}% / Speed: {speed}%)", args);
+            string engineArgs = ttsEngine == "qwen3"
+                ? $" --tts-engine qwen3 --qwen-model {qwenModel}"
+                : " --tts-engine omnivoice";
+            string engLabel = ttsEngine == "qwen3" ? $"Qwen3:{qwenModel.ToUpperInvariant()}" : "OmniVoice";
+
+            string args = $"-u \"scripts/tts_speaker.py\" --npc \"Galadriel\" --lang {ttsLang} --device {mode}{engineArgs} --volume {volume} --speed {speed} --emit-voice-meta --text \"{sampleText}\"";
+            RunBackgroundToolTask($"Testing {engLabel} Voice Output (Galadriel / {ttsLang.ToUpperInvariant()} / Mode: {mode.ToUpperInvariant()} / Vol: {volume}% / Speed: {speed}%)", args);
+        }
+
+        private void UpdateComputeModeItems(bool isQwen, string? preferredCode = null)
+        {
+            if (cmbComputeMode == null) return;
+            string currentCode = preferredCode ?? GetSelectedCode(cmbComputeMode, "auto");
+            if (!isQwen && currentCode == "vulkan")
+            {
+                currentCode = "auto";
+            }
+
+            string[] items = isQwen
+                ? new[]
+                {
+                    "auto — Auto (GPU / Vulkan / Low-End / CPU)",
+                    "cuda — GPU (NVIDIA CUDA)",
+                    "low-gpu — Low-End GPU (<= 6 GB)",
+                    "vulkan — Vulkan GPU (AMD / Intel)",
+                    "cpu — CPU Only"
+                }
+                : new[]
+                {
+                    "auto — Auto (GPU / Low-End / CPU)",
+                    "cuda — GPU (NVIDIA / AMD ROCm)",
+                    "low-gpu — Low-End GPU (<= 6 GB)",
+                    "cpu — CPU Only"
+                };
+
+            bool prevLoading = isLoadingConfig;
+            isLoadingConfig = true;
+            try
+            {
+                cmbComputeMode.ItemsSource = items;
+                SelectByPrefix(cmbComputeMode, currentCode);
+            }
+            finally
+            {
+                isLoadingConfig = prevLoading;
+            }
+        }
+
+        private async Task ShowQwen3NoticeDialogAsync()
+        {
+            var dlg = new Window
+            {
+                Title = $"LOTRO-TTS {AppVersion} — New TTS Engine Option",
+                Width = 560,
+                Height = 320,
+                CanResize = false,
+                WindowStartupLocation = WindowStartupLocation.CenterOwner,
+                Background = bgDark
+            };
+            try
+            {
+                using var iconStream = Avalonia.Platform.AssetLoader.Open(new Uri("avares://LOTRO-TTS/lotro_tts.ico"));
+                dlg.Icon = new WindowIcon(iconStream);
+            }
+            catch { }
+
+            var grid = new Grid
+            {
+                Margin = new Thickness(20),
+                RowDefinitions = new RowDefinitions("Auto,*,Auto")
+            };
+
+            var lblTitle = new TextBlock
+            {
+                Text = "New Optional Engine: Qwen3-TTS (Fast / Low-End / Vulkan / CPU)",
+                FontSize = 15,
+                FontWeight = FontWeight.Bold,
+                Foreground = goldAccent,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 0, 0, 12)
+            };
+            Grid.SetRow(lblTitle, 0);
+            grid.Children.Add(lblTitle);
+
+            var bodyCard = new Border
+            {
+                Background = bgCard,
+                BorderBrush = borderBrush,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(6),
+                Padding = new Thickness(14)
+            };
+            var lblBody = new TextBlock
+            {
+                Text =
+                    "OmniVoice remains the default engine for the highest voice quality (including its Low-End GPU mode).\n\n" +
+                    "New in this release: You can now optionally switch to Qwen3-TTS — a faster, lightweight alternative that is ideal for:\n" +
+                    "  • Low-End GPUs (<= 6 GB VRAM)\n" +
+                    "  • AMD Radeon (RX 5000–9000) & Intel Arc / integrated graphics (Vulkan)\n" +
+                    "  • CPU-only systems\n\n" +
+                    "To try it, select 'Qwen3-TTS' under TTS Engine and click 'Setup TTS (GPU/CPU)'.",
+                FontSize = 12.5,
+                Foreground = textLight,
+                TextWrapping = TextWrapping.Wrap,
+                LineHeight = 18
+            };
+            bodyCard.Child = lblBody;
+            Grid.SetRow(bodyCard, 1);
+            grid.Children.Add(bodyCard);
+
+            var footer = new Grid
+            {
+                ColumnDefinitions = new ColumnDefinitions("*,Auto"),
+                Margin = new Thickness(0, 14, 0, 0)
+            };
+            var chkDontShow = new CheckBox
+            {
+                Content = "Don't show this message again",
+                IsChecked = false,
+                Foreground = textMuted,
+                FontSize = 12,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            Grid.SetColumn(chkDontShow, 0);
+            footer.Children.Add(chkDontShow);
+
+            var btnOk = new Button
+            {
+                Content = "OK",
+                Width = 96,
+                Height = 32,
+                Background = greenOk,
+                Foreground = Brushes.White,
+                FontWeight = FontWeight.Bold,
+                HorizontalContentAlignment = HorizontalAlignment.Center,
+                VerticalContentAlignment = VerticalAlignment.Center,
+                Cursor = new Cursor(StandardCursorType.Hand)
+            };
+            btnOk.Click += (s, e) => dlg.Close();
+            Grid.SetColumn(btnOk, 1);
+            footer.Children.Add(btnOk);
+
+            Grid.SetRow(footer, 2);
+            grid.Children.Add(footer);
+            dlg.Content = grid;
+
+            await dlg.ShowDialog(this);
+            if (chkDontShow.IsChecked == true)
+            {
+                dismissedQwen3Notice = true;
+                SaveConfig();
+            }
         }
 
         private async void OnUpdateBadgeClicked(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
