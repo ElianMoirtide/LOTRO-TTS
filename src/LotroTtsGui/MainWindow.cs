@@ -72,6 +72,22 @@ namespace LotroTtsGui
         private CheckBox chkNarratorMode = null!;
         private ComboBox cmbNarratorVoice = null!;
         private string savedNarratorVoice = "man_male_1";
+        private CheckBox chkOverlayEnabled = null!;
+        private ComboBox cmbOverlayLayout = null!;
+        private Button btnOverlaySettings = null!;
+        private CheckBox chkIdlePreGen = null!;
+        private TextBlock lblZonePreGenStatus = null!;
+        private bool idlePreGenEnabled = false;
+        private OverlayConfig overlayConfig = new();
+        private OverlayWindow? overlayWindow = null;
+        private int? currentZoneCategoryId = null;
+        private string currentZoneName = "";
+        private PreGenPlayerProfile? detectedPlayerProfile = null;
+        private TextBox txtPlayerName = null!;
+        private ComboBox cmbPlayerRace = null!;
+        private ComboBox cmbPlayerGender = null!;
+        private ComboBox cmbPlayerClass = null!;
+        private CancellationTokenSource? playerSaveDebounceCts;
         private Button btnStartStop = null!;
         private Button btnReplayLast = null!;
         private Button btnSkipNext = null!;
@@ -82,6 +98,7 @@ namespace LotroTtsGui
         private Button btnUpdateSources = null!;
         private Button btnInstallPlugin = null!;
         private Button btnTestSpeech = null!;
+        private Button btnPreGenZone = null!;
 
         // Update Checker
         private Button btnUpdateBadge = null!;
@@ -201,7 +218,9 @@ namespace LotroTtsGui
                 try { volumeDebounceCts?.Cancel(); } catch (ObjectDisposedException) { }
                 try { speedDebounceCts?.Cancel(); } catch (ObjectDisposedException) { }
                 try { duckDebounceCts?.Cancel(); } catch (ObjectDisposedException) { }
+                try { playerSaveDebounceCts?.Cancel(); } catch (ObjectDisposedException) { }
                 SaveConfig();
+                try { overlayWindow?.ForceClose(); } catch { }
                 StopActiveProcess();
                 RestoreAudioDuckImmediate();
             };
@@ -355,7 +374,7 @@ namespace LotroTtsGui
 
             var settingsPanel = new Grid
             {
-                RowDefinitions = new RowDefinitions("Auto,Auto,Auto,Auto,Auto")
+                RowDefinitions = new RowDefinitions("Auto,Auto,Auto,Auto,Auto,Auto,Auto")
             };
 
             // Row 0: 4 dropdowns & volume slider
@@ -769,6 +788,242 @@ namespace LotroTtsGui
             Grid.SetRow(row3Grid, 4);
             settingsPanel.Children.Add(row3Grid);
 
+            // Row 5: Native Subtitle & Queue Overlay + Opt-In Idle Zone Pre-Generation
+            var row5Grid = new Grid
+            {
+                ColumnDefinitions = new ColumnDefinitions("3.2*,12,0.9*"),
+                Margin = new Thickness(0, 6, 0, 0)
+            };
+
+            var row5LeftPanel = new WrapPanel
+            {
+                Orientation = Orientation.Horizontal,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+
+            chkOverlayEnabled = new CheckBox
+            {
+                Content = "Subtitle & Queue Overlay",
+                IsChecked = true,
+                Foreground = textLight,
+                FontSize = 12,
+                Margin = new Thickness(0, 0, 8, 0),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            ToolTip.SetTip(chkOverlayEnabled, "Displays a borderless always-on-top overlay with karaoke subtitles, NPC portrait, and quest queue (works in Borderless Windowed / Windowed mode).");
+            chkOverlayEnabled.IsCheckedChanged += (s, e) =>
+            {
+                overlayConfig.Enabled = chkOverlayEnabled.IsChecked ?? true;
+                if (!isLoadingConfig)
+                {
+                    overlayWindow?.RefreshUi();
+                    SaveConfig();
+                }
+            };
+
+            cmbOverlayLayout = new ComboBox
+            {
+                Width = 148,
+                FontSize = 11,
+                Margin = new Thickness(0, 0, 6, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+                ItemsSource = new[]
+                {
+                    "card — Compact Card",
+                    "cinema — Bottom Subtitles"
+                },
+                SelectedIndex = 0
+            };
+            ToolTip.SetTip(cmbOverlayLayout, "Choose between Compact Card (top corner with portrait & queue) or Bottom Subtitles (classic dark centered movie/RPG subtitle bar).");
+            cmbOverlayLayout.SelectionChanged += (s, e) =>
+            {
+                if (isLoadingConfig) return;
+                string mode = GetSelectedCode(cmbOverlayLayout, "card");
+                overlayConfig.LayoutMode = mode;
+                overlayWindow?.SetLayoutMode(mode);
+                SaveConfig();
+            };
+
+            btnOverlaySettings = new Button
+            {
+                Content = "Overlay Settings",
+                FontSize = 11,
+                Background = bgDark,
+                Foreground = goldAccent,
+                BorderBrush = borderBrush,
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(8, 2),
+                Margin = new Thickness(0, 0, 14, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+                Cursor = new Cursor(StandardCursorType.Hand),
+                CornerRadius = new CornerRadius(4)
+            };
+            ToolTip.SetTip(btnOverlaySettings, "Open the live overlay preview and customize position, width, fonts, subtitle style, and click-through lock.");
+            btnOverlaySettings.Click += (s, e) => EnsureOverlayWindow().OpenSettingsPreview();
+
+            chkIdlePreGen = new CheckBox
+            {
+                Content = "Auto Pre-Gen Current Zone (Idle)",
+                IsChecked = false,
+                Foreground = textLight,
+                FontSize = 12,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            ToolTip.SetTip(chkIdlePreGen, "Opt-in: while you play and TTS is idle, pre-generates remaining dialogues in your current quest zone in the background (current NPC first). Yields immediately when you trigger a dialogue.");
+            chkIdlePreGen.IsCheckedChanged += (s, e) =>
+            {
+                idlePreGenEnabled = chkIdlePreGen.IsChecked ?? false;
+                if (!isLoadingConfig)
+                {
+                    SaveConfig();
+                    if (isServiceRunning)
+                        SendServiceIpcCommand(idlePreGenEnabled ? "IDLE_PREGEN:1" : "IDLE_PREGEN:0");
+                }
+            };
+
+            row5LeftPanel.Children.Add(chkOverlayEnabled);
+            row5LeftPanel.Children.Add(cmbOverlayLayout);
+            row5LeftPanel.Children.Add(btnOverlaySettings);
+            row5LeftPanel.Children.Add(chkIdlePreGen);
+            Grid.SetColumn(row5LeftPanel, 0);
+            row5Grid.Children.Add(row5LeftPanel);
+
+            lblZonePreGenStatus = new TextBlock
+            {
+                Text = "Zone: —",
+                FontSize = 11,
+                Foreground = textMuted,
+                VerticalAlignment = VerticalAlignment.Center,
+                HorizontalAlignment = HorizontalAlignment.Right,
+                TextTrimming = TextTrimming.CharacterEllipsis
+            };
+            Grid.SetColumn(lblZonePreGenStatus, 2);
+            row5Grid.Children.Add(lblZonePreGenStatus);
+
+            Grid.SetRow(row5Grid, 5);
+            settingsPanel.Children.Add(row5Grid);
+
+            // Row 6: Optional Fallback Character Profile (used for Live TTS & Pre-Gen when Lua Plugin is inactive)
+            var row6Panel = new WrapPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Margin = new Thickness(0, 6, 0, 0),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+
+            var lblCharTitle = new TextBlock
+            {
+                Text = "Character (Fallback):",
+                FontSize = 11.5,
+                Foreground = textMuted,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 8, 0)
+            };
+            ToolTip.SetTip(lblCharTitle, "Optional character profile used for ${PLAYER}/${RACE}/${CLASS} in live TTS and Pre-Generation when the LOTRO Lua plugin is not active. Overridden automatically by live Script.log plugin data when available.");
+
+            txtPlayerName = new TextBox
+            {
+                PlaceholderText = "Player Name (optional)",
+                Width = 155,
+                FontSize = 11.5,
+                MinHeight = 26,
+                Padding = new Thickness(6, 3),
+                Margin = new Thickness(0, 0, 6, 0),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            ToolTip.SetTip(txtPlayerName, "Fallback character name spoken instead of 'friend' when the LOTRO Lua plugin is inactive.");
+            txtPlayerName.TextChanged += (s, e) =>
+            {
+                if (isLoadingConfig) return;
+                try { playerSaveDebounceCts?.Cancel(); } catch (ObjectDisposedException) { }
+                var cts = new CancellationTokenSource();
+                playerSaveDebounceCts = cts;
+                var token = cts.Token;
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        await Task.Delay(250, token);
+                        if (token.IsCancellationRequested) return;
+                        Dispatcher.UIThread.Post(SaveConfig);
+                    }
+                    catch (OperationCanceledException) { }
+                    finally { cts.Dispose(); }
+                });
+            };
+
+            cmbPlayerRace = new ComboBox
+            {
+                Width = 122,
+                FontSize = 11.5,
+                Margin = new Thickness(0, 0, 6, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+                ItemsSource = new[]
+                {
+                    "Race: Auto",
+                    "Man",
+                    "Elf",
+                    "Dwarf",
+                    "Hobbit",
+                    "Beorning",
+                    "High Elf",
+                    "Stout-axe",
+                    "River Hobbit"
+                },
+                SelectedIndex = 0
+            };
+            cmbPlayerRace.SelectionChanged += (s, e) => SaveConfig();
+
+            cmbPlayerGender = new ComboBox
+            {
+                Width = 90,
+                FontSize = 11.5,
+                Margin = new Thickness(0, 0, 6, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+                ItemsSource = new[]
+                {
+                    "Auto",
+                    "M — Male",
+                    "F — Female"
+                },
+                SelectedIndex = 0
+            };
+            cmbPlayerGender.SelectionChanged += (s, e) => SaveConfig();
+
+            cmbPlayerClass = new ComboBox
+            {
+                Width = 132,
+                FontSize = 11.5,
+                VerticalAlignment = VerticalAlignment.Center,
+                ItemsSource = new[]
+                {
+                    "Class: Auto",
+                    "Burglar",
+                    "Captain",
+                    "Champion",
+                    "Guardian",
+                    "Hunter",
+                    "Lore-Master",
+                    "Minstrel",
+                    "Rune-keeper",
+                    "Warden",
+                    "Beorning",
+                    "Brawler",
+                    "Mariner"
+                },
+                SelectedIndex = 0
+            };
+            cmbPlayerClass.SelectionChanged += (s, e) => SaveConfig();
+
+            row6Panel.Children.Add(lblCharTitle);
+            row6Panel.Children.Add(txtPlayerName);
+            row6Panel.Children.Add(cmbPlayerRace);
+            row6Panel.Children.Add(cmbPlayerGender);
+            row6Panel.Children.Add(cmbPlayerClass);
+
+            Grid.SetRow(row6Panel, 6);
+            settingsPanel.Children.Add(row6Panel);
+
             Grid.SetColumn(settingsPanel, 0);
             configOuterGrid.Children.Add(settingsPanel);
 
@@ -816,7 +1071,7 @@ namespace LotroTtsGui
             // 3. Maintenance & Tools Bar
             var toolsGrid = new Grid
             {
-                ColumnDefinitions = new ColumnDefinitions("*,6,*,6,*,6,*,6,*"),
+                ColumnDefinitions = new ColumnDefinitions("*,6,*,6,*,6,*,6,*,6,*"),
                 Margin = new Thickness(0, 0, 0, 10)
             };
 
@@ -825,6 +1080,8 @@ namespace LotroTtsGui
             btnUpdateSources = CreateToolButton(toolsGrid, 4, "Update XMLs & DB", OnUpdateSourcesClicked);
             btnInstallPlugin = CreateToolButton(toolsGrid, 6, "Install LOTRO Plugin", OnInstallPluginClicked);
             btnTestSpeech = CreateToolButton(toolsGrid, 8, "Test Voice Output", OnTestSpeechClicked);
+            btnPreGenZone = CreateToolButton(toolsGrid, 10, "Pre-Generate Zone", OnPreGenZoneClicked);
+            ToolTip.SetTip(btnPreGenZone, "Pre-synthesize quest dialogues & karaoke subtitles for entire zones or quest packs into the OGG/Opus cache.");
 
             Grid.SetRow(toolsGrid, 3);
             rootGrid.Children.Add(toolsGrid);
@@ -1337,6 +1594,47 @@ namespace LotroTtsGui
                         savedReportEndpoint = (reProp.GetString() ?? "").Trim();
                     }
 
+                    if (root.TryGetProperty("idle_pregen_enabled", out var ipg) && (ipg.ValueKind == JsonValueKind.True || ipg.ValueKind == JsonValueKind.False))
+                    {
+                        idlePreGenEnabled = ipg.GetBoolean();
+                        if (chkIdlePreGen != null) chkIdlePreGen.IsChecked = idlePreGenEnabled;
+                    }
+
+                    if (root.TryGetProperty("player_name", out var pnp) && pnp.ValueKind == JsonValueKind.String)
+                    {
+                        if (txtPlayerName != null) txtPlayerName.Text = (pnp.GetString() ?? "").Trim();
+                    }
+                    if (root.TryGetProperty("player_race", out var prp) && prp.ValueKind == JsonValueKind.String)
+                    {
+                        SelectExactOrFirst(cmbPlayerRace, (prp.GetString() ?? "").Trim());
+                    }
+                    if (root.TryGetProperty("player_gender", out var pgp) && pgp.ValueKind == JsonValueKind.String)
+                    {
+                        string gVal = (pgp.GetString() ?? "").Trim().ToUpperInvariant();
+                        if (gVal.StartsWith("F")) cmbPlayerGender.SelectedIndex = 2;
+                        else if (gVal.StartsWith("M")) cmbPlayerGender.SelectedIndex = 1;
+                        else cmbPlayerGender.SelectedIndex = 0;
+                    }
+                    if (root.TryGetProperty("player_class", out var pcp) && pcp.ValueKind == JsonValueKind.String)
+                    {
+                        SelectExactOrFirst(cmbPlayerClass, (pcp.GetString() ?? "").Trim());
+                    }
+
+                    if (root.TryGetProperty("overlay", out var ovProp) && ovProp.ValueKind == JsonValueKind.Object)
+                    {
+                        overlayConfig = OverlayConfig.FromJsonElement(ovProp);
+                    }
+                    else
+                    {
+                        overlayConfig = new OverlayConfig();
+                        if (root.TryGetProperty("overlay_enabled", out var oe) && (oe.ValueKind == JsonValueKind.True || oe.ValueKind == JsonValueKind.False))
+                            overlayConfig.Enabled = oe.GetBoolean();
+                        if (root.TryGetProperty("show_subtitles", out var ss) && (ss.ValueKind == JsonValueKind.True || ss.ValueKind == JsonValueKind.False))
+                            overlayConfig.ShowSubtitles = ss.GetBoolean();
+                    }
+                    if (chkOverlayEnabled != null) chkOverlayEnabled.IsChecked = overlayConfig.Enabled;
+                    if (cmbOverlayLayout != null) SelectByPrefix(cmbOverlayLayout, overlayConfig.LayoutMode);
+
                     UpdateHotkeyTooltips();
                 }
                 else
@@ -1485,6 +1783,12 @@ namespace LotroTtsGui
                     ["narrator_voice"] = narratorVoice,
                     ["include_prereleases"] = includePrereleases,
                     ["dismissed_qwen3_notice"] = dismissedQwen3Notice,
+                    ["idle_pregen_enabled"] = idlePreGenEnabled,
+                    ["player_name"] = (txtPlayerName?.Text ?? "").Trim(),
+                    ["player_race"] = GetSelectedOptionalText(cmbPlayerRace),
+                    ["player_gender"] = GetSelectedGenderCode(cmbPlayerGender),
+                    ["player_class"] = GetSelectedOptionalText(cmbPlayerClass),
+                    ["overlay"] = overlayConfig.ToDictionary(),
                     ["window_width"] = (int)Math.Round(savedNormalWidth),
                     ["window_height"] = (int)Math.Round(savedNormalHeight),
                     ["window_maximized"] = savedIsMaximized
@@ -2049,6 +2353,7 @@ namespace LotroTtsGui
                 btnUpdateSources.IsEnabled = enabled;
                 btnInstallPlugin.IsEnabled = enabled;
                 btnTestSpeech.IsEnabled = enabled;
+                if (btnPreGenZone != null) btnPreGenZone.IsEnabled = !isTaskRunning;
                 cmbClientLang.IsEnabled = enabled;
                 cmbTtsLang.IsEnabled = enabled;
                 cmbComputeMode.IsEnabled = enabled;
@@ -2578,7 +2883,222 @@ namespace LotroTtsGui
                 }
                 return true;
             }
+            const string overlayPrefix = "[OVERLAY]";
+            if (trimmed.StartsWith(overlayPrefix, StringComparison.Ordinal))
+            {
+                string payload = trimmed.Substring(overlayPrefix.Length).Trim();
+                try
+                {
+                    using var doc = JsonDocument.Parse(payload);
+                    var clone = doc.RootElement.Clone();
+                    Dispatcher.UIThread.Post(() =>
+                    {
+                        try
+                        {
+                            string evType = clone.TryGetProperty("type", out var tp) && tp.ValueKind == JsonValueKind.String ? (tp.GetString() ?? "") : "";
+                            bool isSettingsAction = evType == "action"
+                                && clone.TryGetProperty("action", out var ap)
+                                && ap.ValueKind == JsonValueKind.String
+                                && ap.GetString() == "toggle_settings";
+                            if (!overlayConfig.Enabled && !isSettingsAction && (overlayWindow == null || !overlayWindow.IsSettingsOpen))
+                                return;
+                            EnsureOverlayWindow().HandleJsonEvent(clone);
+                        }
+                        catch { }
+                    });
+                }
+                catch { }
+                return true;
+            }
+            const string zonePrefix = "[CURRENT_ZONE]";
+            if (trimmed.StartsWith(zonePrefix, StringComparison.Ordinal))
+            {
+                string payload = trimmed.Substring(zonePrefix.Length).Trim();
+                try
+                {
+                    using var doc = JsonDocument.Parse(payload);
+                    var r = doc.RootElement;
+                    int? cid = r.TryGetProperty("category_id", out var cp) && cp.ValueKind == JsonValueKind.Number && cp.TryGetInt32(out int cv) ? cv : null;
+                    string zname = r.TryGetProperty("zone_name", out var zp) && zp.ValueKind == JsonValueKind.String ? (zp.GetString() ?? "") : "";
+                    int total = r.TryGetProperty("total", out var totp) && totp.ValueKind == JsonValueKind.Number && totp.TryGetInt32(out int tv) ? tv : 0;
+                    Dispatcher.UIThread.Post(() =>
+                    {
+                        currentZoneCategoryId = cid;
+                        currentZoneName = zname;
+                        if (lblZonePreGenStatus != null && !string.IsNullOrWhiteSpace(zname))
+                        {
+                            lblZonePreGenStatus.Text = total > 0 ? $"Zone: {zname} ({total})" : $"Zone: {zname}";
+                            lblZonePreGenStatus.Foreground = textMuted;
+                            ToolTip.SetTip(lblZonePreGenStatus, $"Current detected quest zone: {zname} ({total} dialogues in lotro.db)");
+                        }
+                    });
+                }
+                catch { }
+                return true;
+            }
+            const string pregenPrefix = "[PREGEN_STATUS]";
+            if (trimmed.StartsWith(pregenPrefix, StringComparison.Ordinal))
+            {
+                string payload = trimmed.Substring(pregenPrefix.Length).Trim();
+                try
+                {
+                    using var doc = JsonDocument.Parse(payload);
+                    var r = doc.RootElement;
+                    string state = r.TryGetProperty("state", out var sp) && sp.ValueKind == JsonValueKind.String ? (sp.GetString() ?? "") : "";
+                    string zname = r.TryGetProperty("zone_name", out var zp) && zp.ValueKind == JsonValueKind.String ? (zp.GetString() ?? "") : "";
+                    int cached = r.TryGetProperty("cached", out var ccp) && ccp.ValueKind == JsonValueKind.Number && ccp.TryGetInt32(out int ccv) ? ccv : 0;
+                    int total = r.TryGetProperty("total", out var totp) && totp.ValueKind == JsonValueKind.Number && totp.TryGetInt32(out int tv) ? tv : 0;
+                    Dispatcher.UIThread.Post(() =>
+                    {
+                        if (lblZonePreGenStatus == null) return;
+                        if (state == "done")
+                        {
+                            lblZonePreGenStatus.Text = $"Zone: {zname} ✓ ({total})";
+                            lblZonePreGenStatus.Foreground = greenOk;
+                        }
+                        else if (state == "running")
+                        {
+                            lblZonePreGenStatus.Text = $"Pre-Gen: {zname} ({cached}/{total})";
+                            lblZonePreGenStatus.Foreground = goldAccent;
+                        }
+                        else if (state == "paused")
+                        {
+                            lblZonePreGenStatus.Text = $"Zone: {zname} ({cached}/{total})";
+                            lblZonePreGenStatus.Foreground = textMuted;
+                        }
+                    });
+                }
+                catch { }
+                return true;
+            }
+            const string playerPrefix = "[PLAYER_INFO]";
+            if (trimmed.StartsWith(playerPrefix, StringComparison.Ordinal))
+            {
+                string payload = trimmed.Substring(playerPrefix.Length).Trim();
+                try
+                {
+                    using var doc = JsonDocument.Parse(payload);
+                    var r = doc.RootElement;
+                    string pname = r.TryGetProperty("name", out var np) ? np.GetString() ?? "" : "";
+                    if (!string.IsNullOrWhiteSpace(pname))
+                    {
+                        var prof = new PreGenPlayerProfile
+                        {
+                            Name = pname,
+                            Race = r.TryGetProperty("race", out var rp) ? rp.GetString() ?? "" : "",
+                            Gender = r.TryGetProperty("gender", out var gp) ? gp.GetString() ?? "M" : "M",
+                            PlayerClass = r.TryGetProperty("player_class", out var clp) ? clp.GetString() ?? "" : "",
+                        };
+                        Dispatcher.UIThread.Post(() => detectedPlayerProfile = prof);
+                    }
+                }
+                catch { }
+                return true;
+            }
             return false;
+        }
+
+        private OverlayWindow EnsureOverlayWindow()
+        {
+            if (overlayWindow == null)
+            {
+                overlayWindow = new OverlayWindow(baseDir, overlayConfig, () =>
+                {
+                    if (cmbOverlayLayout != null)
+                    {
+                        bool prevLoading = isLoadingConfig;
+                        isLoadingConfig = true;
+                        try { SelectByPrefix(cmbOverlayLayout, overlayConfig.LayoutMode); }
+                        finally { isLoadingConfig = prevLoading; }
+                    }
+                    SaveConfig();
+                });
+            }
+            return overlayWindow;
+        }
+
+        private async void OnPreGenZoneClicked(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
+        {
+            if (isTaskRunning) return;
+            if (!IsDatabaseReady())
+            {
+                AppendLog("[WARNING] Quest database (data/lotro.db) is missing. Click 'Build Quest DB' first.", amberWarn);
+                return;
+            }
+            if (OperatingSystem.IsWindows())
+                EnsureEmbeddedPythonSiteEnabled(Path.Combine(baseDir, "python", "win64"));
+
+            var fallbackProf = GetFallbackPlayerProfile();
+            var effectivePlayer = (detectedPlayerProfile != null && !string.IsNullOrWhiteSpace(detectedPlayerProfile.Name))
+                ? detectedPlayerProfile
+                : fallbackProf;
+
+            var opts = new PreGenDialogOptions
+            {
+                BaseDir = baseDir,
+                PythonExe = pythonExe,
+                TtsLang = GetSelectedCode(cmbTtsLang, "de"),
+                TtsEngine = GetSelectedCode(cmbTtsEngine, "omnivoice"),
+                QwenModel = GetSelectedCode(cmbQwenModel, "0.6b"),
+                ComputeMode = GetSelectedCode(cmbComputeMode, "auto"),
+                Speed = Math.Clamp((int)(Math.Round(sliderSpeed.Value / 5.0) * 5), 75, 135),
+                ParagraphPauseMs = paragraphPauseMs,
+                NarratorMode = chkNarratorMode?.IsChecked ?? false,
+                NarratorVoice = GetSelectedVoiceId(cmbNarratorVoice, savedNarratorVoice),
+                CurrentZoneCategoryId = currentZoneCategoryId,
+                CurrentZoneName = currentZoneName,
+                DetectedPlayer = effectivePlayer,
+                IsLiveServiceRunning = isServiceRunning,
+            };
+
+            var dlg = new PreGenDialog(opts);
+            await dlg.ShowDialog(this);
+        }
+
+        private static void SelectExactOrFirst(ComboBox? cmb, string value)
+        {
+            if (cmb == null || cmb.ItemsSource == null) return;
+            if (string.IsNullOrWhiteSpace(value)) { cmb.SelectedIndex = 0; return; }
+            int idx = 0;
+            foreach (var item in cmb.ItemsSource)
+            {
+                if (item is string s && string.Equals(s, value, StringComparison.OrdinalIgnoreCase))
+                {
+                    cmb.SelectedIndex = idx;
+                    return;
+                }
+                idx++;
+            }
+            cmb.SelectedIndex = 0;
+        }
+
+        private static string GetSelectedOptionalText(ComboBox? cmb)
+        {
+            if (cmb == null || cmb.SelectedIndex <= 0) return "";
+            return (cmb.SelectedItem as string)?.Trim() ?? "";
+        }
+
+        private static string GetSelectedGenderCode(ComboBox? cmb)
+        {
+            if (cmb == null || cmb.SelectedIndex <= 0) return "";
+            return cmb.SelectedIndex == 2 ? "F" : "M";
+        }
+
+        private PreGenPlayerProfile? GetFallbackPlayerProfile()
+        {
+            string name = (txtPlayerName?.Text ?? "").Trim();
+            string race = GetSelectedOptionalText(cmbPlayerRace);
+            string gender = GetSelectedGenderCode(cmbPlayerGender);
+            string pclass = GetSelectedOptionalText(cmbPlayerClass);
+            if (string.IsNullOrWhiteSpace(name) && string.IsNullOrWhiteSpace(race) && string.IsNullOrWhiteSpace(pclass))
+                return null;
+            return new PreGenPlayerProfile
+            {
+                Name = name,
+                Race = race,
+                Gender = gender,
+                PlayerClass = pclass,
+            };
         }
 
         private async void OnReportIssueClicked(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
@@ -2692,6 +3212,7 @@ namespace LotroTtsGui
 
             string args = $"-u \"scripts/lotro_service.py\" --client-lang {clientLang} --tts-lang {ttsLang} --mode {mode}{engineArgs} --volume {volume} --speed {speed} --paragraph-pause-ms {paragraphPauseMs} --stop-hotkey {stopHotkey} --replay-hotkey {replayArg} --skip-hotkey {skipArg} --emit-duck-events --gui-ipc" +
                           (qMode ? " --queue-mode" : "") +
+                          (idlePreGenEnabled ? " --idle-pregen" : "") +
                           (narratorMode ? $" --narrator-mode --narrator-voice {narratorVoice}" : "") +
                           (useMouse ? "" : " --no-mouse");
 
@@ -2712,7 +3233,9 @@ namespace LotroTtsGui
                 ? $" | Skip: [{skipHotkey.ToUpperInvariant()}]"
                 : "";
             string duckHint = audioDuckingEnabled ? $"{currentDuckVolume}%" : "OFF";
-            AppendLog($"[HOTKEY] Stop: {stopHint}{replayHint}{skipHint} | Queue: {(qMode ? "ON" : "OFF")} | Ducking: {duckHint}", goldAccent);
+            string overlayHint = overlayConfig.Enabled ? $"ON ({OverlayConfig.StyleDisplayLabel(overlayConfig.SubtitleStyle)})" : "OFF";
+            string idleHint = idlePreGenEnabled ? "ON" : "OFF";
+            AppendLog($"[HOTKEY] Stop: {stopHint}{replayHint}{skipHint} | Queue: {(qMode ? "ON" : "OFF")} | Ducking: {duckHint} | Overlay: {overlayHint} | Idle Pre-Gen: {idleHint}", goldAccent);
             if (narratorMode)
             {
                 AppendLog($"[NARRATOR MODE] Active — all dialogue will be read using single narrator voice: '{narratorVoice}'", goldAccent);
@@ -2767,6 +3290,11 @@ namespace LotroTtsGui
                         btnStartStop.Content = "START LOTRO-TTS";
                         btnStartStop.Background = greenOk;
                         SetButtonsEnabled(true);
+                        if (overlayWindow != null)
+                        {
+                            overlayWindow.ClearNowPlaying();
+                            overlayWindow.SetQueueItems(new List<OverlayQueueItem>());
+                        }
                         AppendLog("[Service Stopped]", amberWarn);
 
                         if (!string.IsNullOrEmpty(detectedMissing))
@@ -2813,30 +3341,48 @@ namespace LotroTtsGui
                 RestoreAudioDuckImmediate();
                 if (activeProcess != null && !activeProcess.HasExited)
                 {
-                    AppendLog("Stopping LOTRO-TTS Service...", amberWarn);
-                    if (OperatingSystem.IsWindows())
+                    AppendLog("Stopping LOTRO-TTS Service cleanly...", amberWarn);
+
+                    // 1. Request graceful shutdown via GUI IPC so listeners, Qwen3 server, and cache writers finish cleanly
+                    try
                     {
-                        try
+                        lock (stdinLock)
                         {
-                            var killPsi = new ProcessStartInfo
-                            {
-                                FileName = "taskkill",
-                                Arguments = $"/PID {activeProcess.Id} /T /F",
-                                CreateNoWindow = true,
-                                UseShellExecute = false
-                            };
-                            using var kp = Process.Start(killPsi);
-                            kp?.WaitForExit(3000);
+                            activeProcess.StandardInput.WriteLine("QUIT");
+                            activeProcess.StandardInput.Flush();
                         }
-                        catch { activeProcess.Kill(); }
+                        if (activeProcess.WaitForExit(1800))
+                            return;
                     }
-                    else
+                    catch { }
+
+                    // 2. Fallback: terminate process tree if graceful shutdown timed out
+                    if (!activeProcess.HasExited)
                     {
-                        try
+                        if (OperatingSystem.IsWindows())
                         {
-                            activeProcess.Kill(entireProcessTree: true);
+                            try
+                            {
+                                var killPsi = new ProcessStartInfo
+                                {
+                                    FileName = "taskkill",
+                                    Arguments = $"/PID {activeProcess.Id} /T /F",
+                                    CreateNoWindow = true,
+                                    UseShellExecute = false
+                                };
+                                using var kp = Process.Start(killPsi);
+                                kp?.WaitForExit(3000);
+                            }
+                            catch { activeProcess.Kill(); }
                         }
-                        catch { activeProcess.Kill(); }
+                        else
+                        {
+                            try
+                            {
+                                activeProcess.Kill(entireProcessTree: true);
+                            }
+                            catch { activeProcess.Kill(); }
+                        }
                     }
                 }
             }

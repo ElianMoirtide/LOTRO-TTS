@@ -51,8 +51,18 @@ def normalize_text_for_matching(text: str) -> str:
 # Normalized prefixes for HUD notifications that must never be mistaken for an open dialog window
 HUD_ALERT_PREFIXES = (
     "questavailable",
+    "availablequest",
+    "availablequests",
+    "pendingquest",
+    "pendingquests",
     "aufgabeverfugbar",
+    "verfugbareaufgabe",
+    "verfugbareaufgaben",
     "quetedisponible",
+    "quetesdisponibles",
+    "quetesenattente",
+    "misiondisponible",
+    "misionesdisponibles",
     "questcompleted",
     "aufgabeabgeschlossen",
     "queteterminee",
@@ -105,11 +115,16 @@ OBJECTIVE_HEADERS = (
 # Normalized action buttons at the bottom of LOTRO Quest & Instance dialogs
 DIALOG_BUTTON_TOKENS = {
     "accept",
+    "acceptquest",
     "decline",
+    "declinequest",
     "continue",
+    "continuequest",
     "finish",
+    "finishquest",
     "complete",
     "cancel",
+    "cancelquest",
     "later",
     "close",
     "travelnow",
@@ -119,31 +134,64 @@ DIALOG_BUTTON_TOKENS = {
     "completequest",
     "completelater",
     "enter",
+    "enternow",
+    "enterlater",
     "launch",
     "annehmen",
+    "aufgabeannehmen",
+    "jetztannehmen",
+    "spaterannehmen",
     "ablehnen",
     "fortsetzen",
+    "jetztfortsetzen",
+    "spaterfortsetzen",
     "weiter",
     "beenden",
+    "aufgabebeenden",
+    "jetztbeenden",
+    "spaterbeenden",
+    "abschliessen",
     "abbrechen",
     "schliessen",
+    "betreten",
+    "jetztbetreten",
+    "spaterbetreten",
+    "starten",
     "jetztreisen",
     "spaterreisen",
     "jetztabschliessen",
     "spaterabschliessen",
     "aufgabeabschliessen",
     "accepter",
+    "accepterlaquete",
     "refuser",
+    "refuserlaquete",
     "continuer",
+    "continuerlaquete",
     "terminer",
     "terminermaintenant",
     "terminerplustard",
     "terminerlaquete",
+    "finirmaintenant",
+    "finirplustard",
     "annuler",
+    "annulerlaquete",
     "fermer",
     "plustard",
     "voyagermaintenant",
     "voyagerplustard",
+    "aceptar",
+    "rechazar",
+    "continuar",
+    "finalizar",
+    "finalizarahora",
+    "finalizarmastarde",
+    "completar",
+    "cancelar",
+    "cerrar",
+    "mastarde",
+    "viajarahora",
+    "viajarmastarde",
 }
 
 CHAT_LINE_RE = re.compile(
@@ -390,6 +438,33 @@ class LotroScreenReader:
                     self._ocr_on_cuda = False
             else:
                 self._ocr_on_cuda = False
+
+            # Tune ONNXRuntime CPU threads explicitly: default ORT spawns threads across every
+            # logical core (including E-cores / HT), causing 3x-6x thread-sync slowdown on CNN OCR.
+            if not self._ocr_on_cuda:
+                try:
+                    n_logical = os.cpu_count() or 4
+                    intra_threads = max(2, min(8, n_logical // 2 if n_logical >= 8 else n_logical))
+                    so_cpu = ort.SessionOptions()
+                    so_cpu.intra_op_num_threads = intra_threads
+                    so_cpu.inter_op_num_threads = 1
+                    so_cpu.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+                    so_cpu.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+                    so_cpu.log_severity_level = 4
+
+                    det_infer = self.ocr_engine.text_detector.infer
+                    det_infer.session = ort.InferenceSession(
+                        det_infer.session._model_path, sess_options=so_cpu, providers=["CPUExecutionProvider"]
+                    )
+                    rec_obj = self.ocr_engine.text_recognizer
+                    for attr_val in rec_obj.__dict__.values():
+                        if hasattr(attr_val, "session") and hasattr(attr_val.session, "_model_path"):
+                            attr_val.session = ort.InferenceSession(
+                                attr_val.session._model_path, sess_options=so_cpu, providers=["CPUExecutionProvider"]
+                            )
+                            break
+                except Exception as e:
+                    print(f"[LotroScreenReader] CPU OCR thread tuning notice: {e}", file=sys.stderr)
 
             # Pre-warm detector and recognizer (including full batch=6 shape)
             try:
@@ -749,8 +824,9 @@ class LotroScreenReader:
         }
 
         h, w = img.shape[:2]
-        # Keep 4K / ultrawide title bars and small dialog buttons legible during text detection
-        det_max_w = 2560 if w >= 3000 else 1920
+        # Keep 4K / ultrawide title bars legible on CUDA; cap CPU full-screen detection at 1920px
+        # (verified 3.6x faster on CPU with full 4K button/body recall).
+        det_max_w = 2560 if (w >= 3000 and self._ocr_on_cuda) else 1920
         boxes = self._detect_and_recognize(img, max_det_width=det_max_w, filter_cpu_hud=require_anchors)
         if not boxes:
             return empty_res
@@ -809,7 +885,9 @@ class LotroScreenReader:
                 continue
 
             tx = b["center_x"]
-            half_w = max(b["w"] * 1.4, min(w * 0.25, 800.0)) if require_anchors else w * 0.55
+            # Scale horizontal window reach with frame height so 4K doesn't clip dialog corners
+            # while ultrawide monitors don't reach across unrelated HUD elements.
+            half_w = max(b["w"] * 1.4, min(w * 0.25, h * 0.46)) if require_anchors else w * 0.55
             max_win_h = max(b["h"] * 30.0, h * 0.65) if require_anchors else float(h)
 
             win_left_est = max(0.0, tx - half_w)
@@ -881,18 +959,13 @@ class LotroScreenReader:
                 else []
             )
             local_objs = local_objs_above or local_objs_beside
-            local_btns = [
-                a for a in btn_boxes
-                if win_left_est <= a["center_x"] <= win_right_est
-                and b["h"] * 4.0 < a["y_min"] - b["y_min"] <= max_win_h
-            ]
 
             has_continuation_below = (
                 not b["text"].isupper()
                 and any(
                     nxt is not b
                     and 0 <= (nxt["y_min"] - b["y_max"]) <= max(22.0, b["h"] * 0.95)
-                    and abs(nxt["x_min"] - b["x_min"]) <= 28
+                    and abs(nxt["x_min"] - b["x_min"]) <= max(28.0, b["h"] * 1.4)
                     for nxt in non_ctrl_boxes
                 )
             )
@@ -906,6 +979,32 @@ class LotroScreenReader:
                 )
             )
 
+            # Associate dialog buttons using asymmetric LOTRO window geometry:
+            # - 'Aa' always sits at the bottom-right corner of the dialog (never far to the left of a candidate).
+            # - Left-column body lines span rightward across the two-column dialog, never leftward into another UI panel.
+            if b_is_body_first_line and require_anchors:
+                btn_left_est = b["x_min"] - max(40.0, b["h"] * 2.0)
+                btn_right_est = min(float(w), b["x_min"] + max(b["w"] * 2.5, min(w * 0.44, h * 0.78)))
+                min_btn_dy = b["h"] * 2.5
+            else:
+                btn_left_est = max(0.0, tx - min(half_w, max(b["w"] * 0.9, min(w * 0.22, h * 0.40)))) if require_anchors else 0.0
+                btn_right_est = win_right_est if require_anchors else float(w)
+                min_btn_dy = b["h"] * 4.0
+
+            local_btns = []
+            for a in btn_boxes:
+                if not (min_btn_dy < a["y_min"] - b["y_min"] <= max_win_h):
+                    continue
+                if not (btn_left_est <= a["center_x"] <= btn_right_est):
+                    continue
+                if require_anchors and a["text"].strip() == "Aa":
+                    if b_is_body_first_line:
+                        if a["x_min"] < b["x_min"]:
+                            continue
+                    elif a["center_x"] < tx - max(20.0, b["w"] * 0.15):
+                        continue
+                local_btns.append(a)
+
             # Determine vertical and horizontal bounds of left-column dialogue text for this candidate
             body_top = (
                 (b["y_min"] - 4)
@@ -913,25 +1012,58 @@ class LotroScreenReader:
                 else max([b["y_max"]] + [a["y_max"] for a in local_levels])
             )
             body_bottom = min([a["y_min"] for a in local_btns]) if local_btns else min(float(h), b["y_min"] + max_win_h * 0.88)
-            right_split_x = min([a["x_min"] for a in local_objs]) - 10.0 if local_objs else (tx + half_w * 0.18 if require_anchors else w * 0.58)
+            if local_objs:
+                right_split_x = min(a["x_min"] for a in local_objs) - 10.0
+            elif b_is_body_first_line and require_anchors:
+                right_split_x = b["x_min"] + max(b["w"] * 0.85, min(w * 0.16, h * 0.28))
+            else:
+                right_split_x = (tx + half_w * 0.18) if require_anchors else (w * 0.58)
 
+            body_left_est = (b["x_min"] - max(35.0, b["h"] * 1.8)) if (b_is_body_first_line and require_anchors) else (win_left_est - 20.0)
             body_lines = [
                 ln for ln in non_ctrl_boxes
                 if (b_is_body_first_line or ln is not b)
                 and ln["y_min"] >= body_top - 4
                 and ln["y_max"] <= body_bottom + 4
-                and ln["x_min"] >= win_left_est - 20
+                and ln["x_min"] >= body_left_est
                 and ln["center_x"] < right_split_x
             ]
+
+            # Handle single-line quote-less dark-blue dialogs when title bar vanished
+            if (
+                not b_is_body_first_line
+                and q_id is None
+                and not local_levels
+                and not body_lines
+                and any(a["text"].strip() != "Aa" for a in local_btns)
+                and len(b["text"]) >= 22
+                and not b["text"].isupper()
+                and bool(re.search(r"[a-zäöüßéèêà]{4,}", b["text"]))
+            ):
+                b_is_body_first_line = True
+                body_lines = [b]
+
+            # Prune buttons that sit completely to the left of this candidate's body column
+            # (prevents right-side quest tracker entries from stealing a center dialog's buttons).
+            if require_anchors and local_btns and body_lines:
+                body_left = min(ln["x_min"] for ln in body_lines)
+                min_btn_xmax = body_left - max(50.0, b["h"] * 2.5)
+                local_btns = [a for a in local_btns if a["x_max"] >= min_btn_xmax]
 
             is_inst_prefix = bool(re.search(r"^(INSTANZ|INSTANCE)\b", b["text"], re.IGNORECASE))
 
             # Check coherent left-aligned paragraph structure (4+ lines aligned on left margin)
+            align_tol = max(35.0, b["h"] * 1.6)
             has_aligned_paragraph = False
             if len(body_lines) >= 4:
                 x_mins = sorted(ln["x_min"] for ln in body_lines[:6])
-                if (x_mins[-1] - x_mins[0]) <= 35:
+                if (x_mins[-1] - x_mins[0]) <= align_tol:
                     has_aligned_paragraph = True
+            has_compact_aligned = False
+            if not has_aligned_paragraph and 2 <= len(body_lines) <= 3:
+                x_mins = sorted(ln["x_min"] for ln in body_lines)
+                if (x_mins[-1] - x_mins[0]) <= max(20.0, b["h"] * 1.1):
+                    has_compact_aligned = True
 
             body_char_count = sum(len((ln["text"] or "").strip()) for ln in body_lines)
             has_strong_prose_block = has_aligned_paragraph and len(body_lines) >= 5 and body_char_count >= 160
@@ -958,27 +1090,43 @@ class LotroScreenReader:
                 min_obj_dy = max(0.0, min(a["y_min"] - b["y_max"] for a in local_objs))
                 score += 120.0 - min_obj_dy * 0.25
             if local_btns:
-                score += 90.0
+                action_btns = [a for a in local_btns if a["text"].strip() != "Aa"]
+                has_aa_btn = len(action_btns) < len(local_btns)
+                if action_btns:
+                    score += 95.0
+                    if len(action_btns) >= 2:
+                        score += 20.0
+                    if has_aa_btn:
+                        score += 15.0
+                else:
+                    score += 75.0
             if is_inst_prefix:
                 score += 110.0
-            if has_aligned_paragraph:
-                score += 45.0
+            if has_strong_prose_block:
+                score += 70.0
+            elif has_aligned_paragraph:
+                score += 50.0
+            elif has_compact_aligned and body_char_count >= 45:
+                score += 30.0
             elif len(body_lines) >= 1:
-                score += min(30.0, len(body_lines) * 8.0)
+                score += min(18.0, len(body_lines) * 6.0)
 
-            # Penalize if another non-noise box sits between candidate b and the dialog's level/objective header
+            # Penalize if another non-noise box sits between candidate b and the dialog's top anchor
+            # (level/objective header when present, otherwise the first dialogue body line — never body_top + 1000).
             if not b_is_body_first_line:
-                anchor_top_y = min(
-                    [a["y_min"] for a in local_levels] + [a["y_min"] for a in local_objs] + [body_top + 1000.0]
-                )
-                intervening = sum(
-                    1 for other in boxes
-                    if other is not b
-                    and b["y_max"] < other["y_min"]
-                    and other["y_max"] < anchor_top_y
-                    and win_left_est <= other["center_x"] <= win_right_est
-                )
-                score -= intervening * 60.0
+                top_anchors = [a["y_min"] for a in local_levels] + [a["y_min"] for a in local_objs]
+                if not top_anchors and body_lines:
+                    top_anchors = [min(ln["y_min"] for ln in body_lines)]
+                if top_anchors:
+                    anchor_top_y = min(top_anchors)
+                    intervening = sum(
+                        1 for other in boxes
+                        if other is not b
+                        and b["y_max"] < other["y_min"]
+                        and other["y_max"] < anchor_top_y
+                        and win_left_est <= other["center_x"] <= win_right_est
+                    )
+                    score -= intervening * 60.0
 
             if q_id:
                 score += 160.0
@@ -1085,6 +1233,46 @@ class LotroScreenReader:
                 q_npc_id = matched_npc_id
                 q_text_id = matched_text_id
 
+        # Targeted low-contrast title-bar strip rescue (e.g. dark-blue completion / skirmish windows):
+        # Only runs when DB lookup failed or produced a low-confidence dialogue mismatch
+        # (0ms overhead on normal verified quests).
+        needs_title_rescue = (
+            not short_crop
+            and bool(body_lines)
+            and (
+                not db_text
+                or (
+                    len(dialog_text.strip()) >= 30
+                    and self._score_dialogue_match(dialog_text, db_text) < 0.35
+                )
+            )
+        )
+        if needs_title_rescue:
+            rescued_title = self._rescue_title_from_strip(
+                img,
+                title_box=title_box,
+                body_lines=body_lines,
+                local_btns=local_btns,
+                median_h=median_h,
+                b_is_body_first_line=b_is_body_first_line,
+                lang=lang,
+            )
+            if rescued_title and len(normalize_text_for_matching(rescued_title)) > len(normalize_text_for_matching(final_title)):
+                if has_db:
+                    m_qid, m_title, m_db_text, m_npc_id, m_text_id = self._match_title_in_db_with_npc(
+                        rescued_title, target_npc=target_npc, lang=lang, dialog_text=dialog_text, player_info=player_info
+                    )
+                    if m_db_text:
+                        q_id = m_qid
+                        final_title = m_title or rescued_title
+                        db_text = m_db_text
+                        q_npc_id = m_npc_id
+                        q_text_id = m_text_id
+                if not db_text and not final_title:
+                    final_title = rescued_title
+                    if re.search(r"^(INSTANZ|INSTANCE)\b", final_title, re.IGNORECASE):
+                        window_type = "instance"
+
         if not db_text:
             # A layout-scoring title hint is not a resolved cross-language quest.
             q_id = None
@@ -1095,15 +1283,22 @@ class LotroScreenReader:
         ox, oy = offset
         win_x1 = int(min(c["x_min"] for c in dialog_constituents)) + ox
         win_y1 = int(min(c["y_min"] for c in dialog_constituents)) + oy
+        ref_h = max(title_box["h"], median_h)
         if b_is_body_first_line or not clean_title:
-            win_y1 = max(0, win_y1 - int(title_box["h"] * 2.4))
+            win_y1 = max(0, win_y1 - int(ref_h * 5.0))
         win_x2 = int(max(c["x_max"] for c in dialog_constituents)) + ox
         win_y2 = int(max(c["y_max"] for c in dialog_constituents)) + oy
-        # Ensure horizontal width covers full two-column dialog around centered title
-        est_half = int(max((win_x2 - win_x1) * 0.52, title_box["w"] * 1.15, 320))
-        t_cx = int(title_box["center_x"]) + ox
-        win_x1 = max(0, min(win_x1, t_cx - est_half))
-        win_x2 = max(win_x2, t_cx + est_half)
+        # Ensure horizontal width covers full two-column dialog
+        if b_is_body_first_line:
+            pad_x = int(ref_h * 1.5)
+            min_dialog_w = int(max(title_box["w"] * 2.3, min(w * 0.36, h * 0.65)))
+            win_x1 = max(0, win_x1 - pad_x)
+            win_x2 = min(w + ox, max(win_x2 + pad_x, win_x1 + min_dialog_w))
+        else:
+            est_half = int(max((win_x2 - win_x1) * 0.52, title_box["w"] * 1.15, min(w * 0.17, h * 0.30)))
+            t_cx = int(title_box["center_x"]) + ox
+            win_x1 = max(0, min(win_x1, t_cx - est_half))
+            win_x2 = max(win_x2, t_cx + est_half)
 
         window_box = (win_x1, win_y1, win_x2, win_y2)
         title_strip = (
@@ -1125,6 +1320,88 @@ class LotroScreenReader:
             "window_box": window_box,
             "_title_strip": title_strip if local_levels and db_text else None,
         }
+
+    def _rescue_title_from_strip(
+        self,
+        img,
+        title_box: Dict[str, Any],
+        body_lines: List[Dict[str, Any]],
+        local_btns: List[Dict[str, Any]],
+        median_h: float,
+        b_is_body_first_line: bool,
+        lang: str = "de",
+    ) -> str:
+        """
+        Re-scans the narrow title-bar band above a detected dialog when the full-screen pass
+        missed or truncated a low-contrast header (e.g. dark-blue completion/skirmish windows).
+        """
+        import cv2
+        import numpy as np
+
+        h, w = img.shape[:2]
+        ref_h = max(12.0, float(median_h or title_box.get("h") or 18.0))
+        constituents = [title_box] + list(local_btns) + list(body_lines)
+        pad_x = max(40.0, ref_h * 2.0)
+        rx1 = max(0, int(min(c["x_min"] for c in constituents) - pad_x))
+        rx2 = min(w, int(max(c["x_max"] for c in constituents) + pad_x))
+        if b_is_body_first_line:
+            min_w = max(body_lines[0]["w"] * 2.3, min(w * 0.36, h * 0.65))
+            if (rx2 - rx1) < min_w:
+                rx2 = min(w, int(rx1 + min_w))
+            ry1 = max(0, int(body_lines[0]["y_min"] - ref_h * 5.2))
+            ry2 = max(ry1 + 16, int(body_lines[0]["y_min"] - ref_h * 0.7))
+        else:
+            ry1 = max(0, int(title_box["y_min"] - ref_h * 1.4))
+            ry2 = min(h, int(title_box["y_max"] + ref_h * 1.4))
+
+        strip_w = rx2 - rx1
+        strip_h = ry2 - ry1
+        if strip_w < 80 or strip_h < 16:
+            return ""
+
+        strip = img[ry1:ry2, rx1:rx2]
+
+        def _extract_best_from_boxes(cands: List[Dict[str, Any]]) -> Tuple[bool, int, float, str]:
+            best = (False, 0, 0.0, "")
+            for c in cands:
+                if (
+                    self._is_hud_alert(c)
+                    or self._is_level_meta(c)
+                    or self._is_objective_hdr(c)
+                    or self._is_dialog_btn(c)
+                    or self._is_chat_or_hud_noise(c)
+                ):
+                    continue
+                clean = re.sub(r"^[^\w\s]+|[^\w\s]+$", "", c["text"]).strip()
+                norm = normalize_text_for_matching(clean)
+                if len(norm) < 4:
+                    continue
+                if not (ref_h * 0.50 <= c["h"] <= ref_h * 2.4):
+                    continue
+                rel_cx = c["center_x"] / float(max(1, strip_w))
+                qid, db_t = self._quick_match_title(clean, lang=lang) if self._quest_index_loaded else (None, None)
+                if not qid and not (0.10 <= rel_cx <= 0.90 and c["conf"] >= 0.60):
+                    continue
+                cand_tuple = (bool(qid), len(norm), float(c["conf"]), db_t or clean)
+                if cand_tuple > best:
+                    best = cand_tuple
+            return best
+
+        try:
+            best = _extract_best_from_boxes(self._detect_and_recognize(strip, max_det_width=1920))
+            if not best[0] and best[1] < 8 and strip.ndim == 3 and strip.shape[2] >= 3:
+                # Fallback for dark-red/gold text on deep-blue header bars:
+                # isolate whichever of channel 0/2 is brighter (Blue in BGR or RGB) so text pops clearly.
+                ch0 = strip[:, :, 0]
+                ch2 = strip[:, :, 2]
+                dom = ch0 if float(np.median(ch0)) >= float(np.median(ch2)) else ch2
+                dom_bgr = cv2.cvtColor(dom, cv2.COLOR_GRAY2BGR)
+                alt = _extract_best_from_boxes(self._detect_and_recognize(dom_bgr, max_det_width=1920))
+                if alt > best:
+                    best = alt
+            return best[3]
+        except Exception:
+            return ""
 
     def _quick_match_title(self, title: str, lang: str = "de") -> Tuple[Optional[int], Optional[str]]:
         """Fast title lookup against in-memory quest index for scoring (~0.05ms)."""

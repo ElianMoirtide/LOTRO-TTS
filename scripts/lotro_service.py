@@ -125,6 +125,8 @@ def _get_win32_security_apis():
             ctypes.POINTER(wintypes.DWORD),
         ]
         k32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+        k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        k32.GetExitCodeProcess.restype = wintypes.BOOL
 
         adv = ctypes.WinDLL("advapi32", use_last_error=True)
         adv.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
@@ -407,6 +409,8 @@ class LotroPipelineService:
         tts_engine: str = "omnivoice",
         qwen_backend: str = "audiocpp",
         qwen_model: str = "0.6b",
+        idle_pregen: bool = False,
+        overlay_hotkeys: Optional[Dict[str, str]] = None,
     ):
         self.lotro_docs_dir = Path(lotro_docs_dir)
         self.script_log_path = self.lotro_docs_dir / "Script.log"
@@ -430,6 +434,19 @@ class LotroPipelineService:
         self.skip_hotkey = (skip_hotkey or "").lower().strip()
         self.emit_duck_events = bool(emit_duck_events)
         self.gui_ipc = bool(gui_ipc)
+        self._idle_pregen_enabled = bool(idle_pregen)
+        default_ov_keys = {
+            "settings": "ctrl+alt+o",
+            "style": "ctrl+alt+a",
+            "lock": "ctrl+alt+l",
+            "subtitles": "ctrl+alt+s",
+            "portrait": "ctrl+alt+p",
+        }
+        if isinstance(overlay_hotkeys, dict):
+            for k, v in overlay_hotkeys.items():
+                if k in default_ov_keys and v is not None:
+                    default_ov_keys[k] = str(v).lower().strip()
+        self.overlay_hotkeys = default_ov_keys
 
         # Auto-detect CUDA/ROCm/Vulkan GPU (activating Low-End GPU mode <= 6.5 GB VRAM) and verify kernel execution
         from tts_speaker import resolve_compute_profile
@@ -481,7 +498,9 @@ class LotroPipelineService:
 
         self.last_log_pos = 0
         self.log_identity = None
-        self.player_info = PlayerInfo()
+        self._plugin_player_info: Optional[PlayerInfo] = None
+        self._fallback_player_info: PlayerInfo = self._load_fallback_player_info(base_dir / "config.json")
+        self.player_info = self._fallback_player_info
         try:
             with self.script_log_path.open("rb") as log:
                 stat = os.fstat(log.fileno())
@@ -493,6 +512,13 @@ class LotroPipelineService:
                     self._consume_player_info(raw_line.decode("utf-8", errors="replace").strip())
         except FileNotFoundError:
             pass
+        self._sync_effective_player_info()
+        if self.player_info and self.player_info.name:
+            src_tag = "LOTRO Lua plugin" if (self._plugin_player_info and self._plugin_player_info.name) else "config.json fallback"
+            logger.info(
+                f"Active Character Profile ({src_tag}): {self.player_info.name} "
+                f"({self.player_info.race or '-'} / {self.player_info.gender or '-'} / {self.player_info.player_class or '-'})"
+            )
 
         self.last_detected_client_lang = self.game_lang.upper()
         self.last_detected_target = ""
@@ -520,15 +546,56 @@ class LotroPipelineService:
         self._uipi_warned_pids: set[int] = set()
         self._own_token_privileges = _get_own_token_privileges_win32() if sys.platform.startswith("win") else None
 
+        self._shutdown_event = threading.Event()
+        self._resources_closed = False
+        self._keyboard_listener = None
+        self._mouse_listener = None
+        self._gui_parent_pid: Optional[int] = None
+        self._gui_parent_create_time: Optional[float] = None
+        if self.gui_ipc:
+            try:
+                ppid = os.getppid()
+                if ppid and ppid > 0:
+                    self._gui_parent_pid = ppid
+                    try:
+                        import psutil
+
+                        self._gui_parent_create_time = psutil.Process(ppid).create_time()
+                    except Exception:
+                        self._gui_parent_create_time = None
+            except Exception:
+                pass
+            self.speaker.subtitle_callback = self._on_speaker_subtitle
+            if self.player_info and self.player_info.name:
+                self._emit_player_info()
+
+        self._ocr_pending_queue: queue.Queue = queue.Queue(maxsize=15)
+        self._pending_display_lock = threading.Lock()
+        self._pending_ocr_entries: list[tuple[int, str, str]] = []
+        self._queued_display_entries: list[tuple[int, str, str]] = []
+        self._scan_seq = 0
+        self._job_seq = 0
+        self._last_queued_key: Optional[tuple[str, str]] = None
+
+        self._idle_pregen_cancel = threading.Event()
+        self._idle_pregen_wake = threading.Event()
+        self._last_activity_ts = time.monotonic()
+        self._current_zone_lock = threading.Lock()
+        self._current_zone_info: Optional[Dict[str, Any]] = None
+        self._completed_pregen_sigs: set[tuple] = set()
+
         self._preview_condition = threading.Condition()
         self._pending_preview = None
         self._scan_id = 0
-        # Keep the CPU inference path free from competing preview work.
-        self._async_preview = device != "cpu"
-        if self._async_preview:
-            threading.Thread(target=self._preview_loop, daemon=True).start()
+        # Save bug-report JPEG preview asynchronously on all modes so it never blocks OCR/TTFA.
+        self._async_preview = True
+        threading.Thread(target=self._preview_loop, daemon=True).start()
+        self._ocr_worker = threading.Thread(target=self._ocr_resolver_loop, daemon=True)
+        self._ocr_worker.start()
         self._queue_worker = threading.Thread(target=self._dialogue_worker_loop, daemon=True)
         self._queue_worker.start()
+        self._idle_pregen_worker = threading.Thread(target=self._idle_pregen_loop, daemon=True)
+        self._idle_pregen_worker.start()
 
     def get_lotro_window(self) -> Optional[Dict[str, Any]]:
         """
@@ -1012,8 +1079,31 @@ class LotroPipelineService:
             img = np.ascontiguousarray(np.array(screenshot)[:, :, :3])
             return img
 
+    @staticmethod
+    def _load_fallback_player_info(config_file: Path) -> PlayerInfo:
+        """Loads optional fallback character profile from config.json (used when Script.log has no TTS:INFO)."""
+        if not config_file.exists():
+            return PlayerInfo()
+        try:
+            cfg = json.loads(config_file.read_text(encoding="utf-8"))
+            name = str(cfg.get("player_name") or "").strip()
+            race = str(cfg.get("player_race") or "").strip()
+            gender_raw = str(cfg.get("player_gender") or "").strip().upper()
+            gender = "F" if gender_raw.startswith("F") else ("M" if gender_raw.startswith("M") else "")
+            pclass = str(cfg.get("player_class") or "").strip()
+            return PlayerInfo(name=name, race=race, gender=gender, player_class=pclass)
+        except Exception:
+            return PlayerInfo()
+
+    def _sync_effective_player_info(self):
+        """Uses live LOTRO Lua plugin player info if available, otherwise falls back to config.json profile."""
+        if self._plugin_player_info and self._plugin_player_info.name:
+            self.player_info = self._plugin_player_info
+        else:
+            self.player_info = self._fallback_player_info
+
     def _refresh_live_config(self):
-        """Hot-reloads dynamic service settings (e.g. queue_mode) when config.json changes."""
+        """Hot-reloads dynamic service settings (queue_mode, idle_pregen_enabled, fallback character) when config.json changes."""
         config_file = base_dir / "config.json"
         if not config_file.exists():
             return
@@ -1024,8 +1114,385 @@ class LotroPipelineService:
                 self._live_cfg_mtime = mtime
                 if "queue_mode" in cfg:
                     self.queue_mode = bool(cfg["queue_mode"])
+                if "idle_pregen_enabled" in cfg:
+                    new_idle = bool(cfg["idle_pregen_enabled"])
+                    if new_idle != self._idle_pregen_enabled:
+                        self._idle_pregen_enabled = new_idle
+                        if new_idle:
+                            self._idle_pregen_wake.set()
+                        else:
+                            self._idle_pregen_cancel.set()
+                name = str(cfg.get("player_name") or "").strip()
+                race = str(cfg.get("player_race") or "").strip()
+                gender_raw = str(cfg.get("player_gender") or "").strip().upper()
+                gender = "F" if gender_raw.startswith("F") else ("M" if gender_raw.startswith("M") else "")
+                pclass = str(cfg.get("player_class") or "").strip()
+                new_fb = PlayerInfo(name=name, race=race, gender=gender, player_class=pclass)
+                if new_fb != self._fallback_player_info:
+                    self._fallback_player_info = new_fb
+                    self._sync_effective_player_info()
+                    if not (self._plugin_player_info and self._plugin_player_info.name):
+                        self._idle_pregen_wake.set()
         except Exception:
             pass
+
+    def _emit_gui_event(self, tag: str, payload: dict):
+        """Emits a single-line JSON control event on stdout for the Avalonia GUI host."""
+        if not self.gui_ipc:
+            return
+        try:
+            print(f"[{tag}]{json.dumps(payload, ensure_ascii=False)}", flush=True)
+        except Exception:
+            pass
+
+    def _emit_overlay(self, event_type: str, **fields):
+        payload = {"type": event_type}
+        payload.update(fields)
+        self._emit_gui_event("OVERLAY", payload)
+
+    def _emit_player_info(self):
+        p = self.player_info
+        if not p:
+            return
+        self._emit_gui_event(
+            "PLAYER_INFO",
+            {
+                "name": p.name or "",
+                "race": p.race or "",
+                "gender": p.gender or "M",
+                "player_class": p.player_class or "",
+            },
+        )
+
+    def _on_speaker_subtitle(self, event_type: str, payload):
+        if not self.gui_ipc:
+            return
+        if event_type == "stream_sentence" and isinstance(payload, dict):
+            self._emit_overlay(
+                "sub_stream",
+                index=int(payload.get("index", 0) or 0),
+                text=str(payload.get("text", "") or ""),
+                d=float(payload.get("d", 0.0) or 0.0),
+                lead_pad=float(payload.get("lead_pad", 0.0) or 0.0),
+                next_text=str(payload.get("next_text", "") or ""),
+                all_sentences=payload.get("all_sentences") or [],
+                narr=bool(payload.get("narr", False)),
+                all_narr=payload.get("all_narr") or [],
+            )
+        elif event_type == "schedule":
+            self._emit_overlay("sub_schedule", entries=payload or [])
+        elif event_type == "text":
+            self._emit_overlay("sub_text", text=str(payload or ""))
+        elif event_type == "clear":
+            self._emit_overlay("sub_clear")
+
+    def _sync_overlay_queue(self):
+        if not self.gui_ipc:
+            return
+        with self._pending_display_lock:
+            items = [
+                {"title": t, "npc": n} for _, t, n in self._queued_display_entries
+            ] + [
+                {"title": t, "npc": n} for _, t, n in self._pending_ocr_entries
+            ]
+        self._emit_overlay("queue", items=items)
+
+    def _resolve_npc_overlay_meta(self, speaker_target: str) -> tuple[str, Optional[int], str]:
+        if not speaker_target or speaker_target == "narrator":
+            return "Narrator", None, "narrator"
+        fallback_id = int(speaker_target) if speaker_target.isdigit() else None
+        try:
+            info = self.speaker._resolve_npc_details(speaker_target)
+            return (
+                info.get("name") or speaker_target,
+                info.get("npc_id") if info.get("npc_id") is not None else fallback_id,
+                info.get("category") or "narrator",
+            )
+        except Exception:
+            return speaker_target, fallback_id, "narrator"
+
+    def _preempt_idle_pregen(self):
+        """Immediately pauses/cancels background idle pre-generation when live user activity occurs."""
+        self._last_activity_ts = time.monotonic()
+        self._idle_pregen_cancel.set()
+
+    def _update_current_zone_from_quest(self, quest_id: Optional[int], npc_id: Optional[int] = None):
+        """Looks up zone/category metadata for a matched quest_id and notifies GUI + idle pre-gen worker."""
+        if not quest_id:
+            return
+        try:
+            conn = self.speaker._get_db_conn()
+            if conn is None:
+                return
+            lang = self.tts_lang if self.tts_lang in ("en", "de", "fr", "es") else "en"
+            row = conn.execute(
+                f"""
+                SELECT
+                    q.category_id,
+                    COALESCE(NULLIF(q.category_name_{lang}, ''), q.category_name_en, 'Category ' || q.category_id),
+                    COALESCE(NULLIF(q.region_name_{lang}, ''), q.region_name_en, ''),
+                    COALESCE(q.pack_id, '')
+                FROM Quests q
+                WHERE q.id = ?
+                """,
+                (int(quest_id),),
+            ).fetchone()
+            if not row or row[0] is None:
+                return
+            cat_id, zone_name, region_name, pack_id = int(row[0]), str(row[1] or ""), str(row[2] or ""), str(row[3] or "")
+            total_lines = conn.execute(
+                """
+                SELECT COUNT(*)
+                FROM Quest_Texts qt
+                JOIN Quests q ON q.id = qt.quest_id
+                WHERE q.category_id = ? AND qt.text_type IN ('bestower', 'dialog')
+                """,
+                (cat_id,),
+            ).fetchone()[0]
+            with self._current_zone_lock:
+                prev = self._current_zone_info
+                changed = (prev is None) or (prev.get("category_id") != cat_id) or (prev.get("npc_id") != npc_id)
+                self._current_zone_info = {
+                    "category_id": cat_id,
+                    "zone_name": zone_name,
+                    "region_name": region_name,
+                    "pack_id": pack_id,
+                    "npc_id": int(npc_id) if npc_id is not None else None,
+                    "total_lines": int(total_lines or 0),
+                }
+            if changed:
+                self._emit_gui_event(
+                    "CURRENT_ZONE",
+                    {
+                        "category_id": cat_id,
+                        "zone_name": zone_name,
+                        "region_name": region_name,
+                        "pack_id": pack_id,
+                        "npc_id": int(npc_id) if npc_id is not None else None,
+                        "total": int(total_lines or 0),
+                    },
+                )
+                if self._idle_pregen_enabled:
+                    self._idle_pregen_wake.set()
+        except Exception as e:
+            logger.debug(f"Current zone lookup failed for quest {quest_id}: {e}")
+
+    def _is_pipeline_busy(self) -> bool:
+        with self._lock:
+            if self._is_scanning or self._is_speaking:
+                return True
+        if not self._ocr_pending_queue.empty() or not self._dialogue_queue.empty():
+            return True
+        if self.speaker and (self.speaker.is_speaking() or self.speaker._live_priority_event.is_set()):
+            return True
+        return False
+
+    def _idle_pregen_loop(self):
+        """
+        Opt-in low-priority background pre-generator for the player's current zone.
+        Only synthesizes while the pipeline has been idle for >= 6s, prioritizes the current NPC first,
+        and yields immediately at the next chunk boundary when a live dialogue trigger arrives.
+        """
+        idle_delay_s = 6.0
+        while not self._shutdown_event.is_set():
+            self._idle_pregen_wake.wait(timeout=2.0)
+            self._idle_pregen_wake.clear()
+            if self._shutdown_event.is_set():
+                break
+
+            self._refresh_live_config()
+            if not self._idle_pregen_enabled:
+                continue
+
+            with self._current_zone_lock:
+                zone_info = dict(self._current_zone_info) if self._current_zone_info else None
+            if not zone_info or zone_info.get("category_id") is None:
+                continue
+
+            if self._is_pipeline_busy():
+                continue
+
+            idle_for = time.monotonic() - self._last_activity_ts
+            if idle_for < idle_delay_s:
+                continue
+
+            cat_id = int(zone_info["category_id"])
+            zone_name = zone_info["zone_name"]
+            cur_npc_id = zone_info.get("npc_id")
+            pinfo = self.player_info
+            p_sig = (pinfo.name, pinfo.race, pinfo.gender, pinfo.player_class) if pinfo else ("", "", "", "")
+            run_sig = (
+                cat_id,
+                self.tts_lang,
+                self.tts_engine,
+                self.qwen_model,
+                self.narrator_mode,
+                self.narrator_voice,
+                self.speaker.speed,
+                self.speaker.paragraph_pause_ms,
+                p_sig,
+            )
+            if run_sig in self._completed_pregen_sigs:
+                continue
+
+            # Fetch current zone quest texts (current NPC first, then rest of zone)
+            try:
+                conn = self.speaker._get_db_conn()
+                if conn is None:
+                    continue
+                t_lang = self.tts_lang if self.tts_lang in ("en", "de", "fr", "es") else "en"
+                rows = conn.execute(
+                    f"""
+                    SELECT
+                        qt.quest_id,
+                        qt.npc_id,
+                        COALESCE(NULLIF(qt.text_{t_lang}, ''), qt.text_en) AS raw_text
+                    FROM Quest_Texts qt
+                    JOIN Quests q ON q.id = qt.quest_id
+                    WHERE q.category_id = ? AND qt.text_type IN ('bestower', 'dialog')
+                    ORDER BY
+                        CASE WHEN qt.npc_id = ? THEN 0 ELSE 1 END,
+                        qt.quest_id ASC,
+                        qt.order_index ASC
+                    """,
+                    (cat_id, cur_npc_id if cur_npc_id is not None else -1),
+                ).fetchall()
+            except Exception as e:
+                logger.debug(f"[IDLE PREGEN] DB query failed: {e}")
+                continue
+
+            rows = [(int(qid), nid, (txt or "").strip()) for qid, nid, txt in rows if txt and txt.strip()]
+            total_rows = len(rows)
+            if total_rows == 0:
+                self._completed_pregen_sigs.add(run_sig)
+                continue
+
+            self._idle_pregen_cancel.clear()
+            cached_or_done = 0
+            newly_generated = 0
+            interrupted = False
+            last_status_emit = 0.0
+
+            logger.info(f"[IDLE PREGEN] Starting background pre-generation for '{zone_name}' ({total_rows} dialogues)...")
+            self._emit_gui_event(
+                "PREGEN_STATUS",
+                {
+                    "state": "running",
+                    "category_id": cat_id,
+                    "zone_name": zone_name,
+                    "cached": 0,
+                    "total": total_rows,
+                    "generated": 0,
+                },
+            )
+
+            for idx, (qid, npc_id, raw_text) in enumerate(rows, 1):
+                if self._shutdown_event.is_set() or self._idle_pregen_cancel.is_set() or not self._idle_pregen_enabled:
+                    interrupted = True
+                    break
+                if self._is_pipeline_busy():
+                    interrupted = True
+                    break
+                with self._current_zone_lock:
+                    cur_cat = self._current_zone_info.get("category_id") if self._current_zone_info else None
+                if cur_cat != cat_id:
+                    interrupted = True
+                    break
+
+                src_lang = self.tts_lang if self.tts_lang in ("en", "de", "fr", "es") else "en"
+                formatted = LotroScreenReader._format_player_placeholders(raw_text, src_lang, player_info=pinfo)
+                if not formatted:
+                    cached_or_done += 1
+                    continue
+
+                if self.tts_lang in ("it", "nl"):
+                    try:
+                        formatted = self.translator.translate(formatted, src_lang="en", target_lang=self.tts_lang)
+                    except Exception:
+                        pass
+
+                npc_arg = str(npc_id) if npc_id is not None else "narrator"
+                try:
+                    status, _ = self.speaker.synthesize_to_cache(
+                        formatted,
+                        npc_name_or_category=npc_arg,
+                        lang=self.tts_lang,
+                        cancel_event=self._idle_pregen_cancel,
+                        narrator_mode=self.narrator_mode,
+                        narrator_voice=self.narrator_voice,
+                    )
+                except Exception as e:
+                    logger.debug(f"[IDLE PREGEN] Skipped quest {qid}: {e}")
+                    continue
+
+                if status == "canceled":
+                    interrupted = True
+                    break
+                elif status == "generated":
+                    cached_or_done += 1
+                    newly_generated += 1
+                    now = time.monotonic()
+                    self._emit_gui_event(
+                        "PREGEN_STATUS",
+                        {
+                            "state": "running",
+                            "category_id": cat_id,
+                            "zone_name": zone_name,
+                            "cached": cached_or_done,
+                            "total": total_rows,
+                            "generated": newly_generated,
+                        },
+                    )
+                    last_status_emit = now
+                    # Brief yield between syntheses so LOTRO frame pacing remains smooth
+                    if self._idle_pregen_cancel.wait(timeout=0.35):
+                        interrupted = True
+                        break
+                else:
+                    cached_or_done += 1
+                    now = time.monotonic()
+                    if (now - last_status_emit) >= 0.75 or idx == total_rows:
+                        last_status_emit = now
+                        self._emit_gui_event(
+                            "PREGEN_STATUS",
+                            {
+                                "state": "running",
+                                "category_id": cat_id,
+                                "zone_name": zone_name,
+                                "cached": cached_or_done,
+                                "total": total_rows,
+                                "generated": newly_generated,
+                            },
+                        )
+
+            if interrupted:
+                self._emit_gui_event(
+                    "PREGEN_STATUS",
+                    {
+                        "state": "paused",
+                        "category_id": cat_id,
+                        "zone_name": zone_name,
+                        "cached": cached_or_done,
+                        "total": total_rows,
+                        "generated": newly_generated,
+                    },
+                )
+            else:
+                self._completed_pregen_sigs.add(run_sig)
+                logger.info(
+                    f"[IDLE PREGEN] Zone '{zone_name}' ready ({cached_or_done}/{total_rows} cached, {newly_generated} newly synthesized)."
+                )
+                self._emit_gui_event(
+                    "PREGEN_STATUS",
+                    {
+                        "state": "done",
+                        "category_id": cat_id,
+                        "zone_name": zone_name,
+                        "cached": cached_or_done,
+                        "total": total_rows,
+                        "generated": newly_generated,
+                    },
+                )
 
     def _is_canceled(
         self,
@@ -1225,7 +1692,110 @@ class LotroPipelineService:
                     meta_map.clear()
                 meta_map[(final_text, speaker_target, active_tts_lang)] = dialogue_ctx
 
+        if matched_qid:
+            self._update_current_zone_from_quest(matched_qid, matched_npc_id)
+
         return final_text, speaker_target, active_tts_lang
+
+    def _ocr_resolver_loop(self):
+        """Resolves queued screenshots immediately in background so RAM is freed and overlay shows real titles."""
+        while not self._shutdown_event.is_set():
+            try:
+                job = self._ocr_pending_queue.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            scan_id = None
+            try:
+                (
+                    item_epoch,
+                    scan_id,
+                    screen_img,
+                    active_client_lang,
+                    active_tts_lang,
+                    target_name,
+                    explicit_target,
+                    p_info,
+                    triggered_at,
+                ) = job
+                if self._is_canceled(expected_epoch=item_epoch):
+                    del screen_img
+                    continue
+
+                with self._lock:
+                    if item_epoch != self._queue_epoch:
+                        del screen_img
+                        continue
+                    self._is_scanning = True
+
+                resolved = None
+                try:
+                    resolved = self._resolve_dialogue_from_capture(
+                        screen_img,
+                        active_client_lang,
+                        active_tts_lang,
+                        target_name,
+                        explicit_target,
+                        p_info,
+                        expected_epoch=item_epoch,
+                    )
+                finally:
+                    del screen_img
+                    with self._lock:
+                        self._is_scanning = False
+
+                if self._is_canceled(expected_epoch=item_epoch):
+                    continue
+
+                if not resolved:
+                    self._emit_overlay("toast", message="No quest detected — try again", duration=3.2, is_error=True)
+                    continue
+
+                final_text, speaker_target, out_lang = resolved
+                title = "Dialogue"
+                meta_map = getattr(self, "_dialogue_meta_by_key", None)
+                if isinstance(meta_map, dict):
+                    with self._lock:
+                        ctx = meta_map.get((final_text, speaker_target, out_lang))
+                        if ctx and ctx.get("quest_title"):
+                            title = str(ctx["quest_title"])
+                npc_disp, _, _ = self._resolve_npc_overlay_meta(speaker_target)
+
+                dedup_key = (final_text, speaker_target)
+                with self._lock:
+                    busy_now = (
+                        self._is_speaking
+                        or (self.speaker and self.speaker.is_speaking())
+                        or not self._dialogue_queue.empty()
+                    )
+                    if busy_now and self._last_queued_key == dedup_key:
+                        self._emit_overlay("toast", message=f"Already queued: {title}", duration=2.2, is_error=False)
+                        logger.info(f"[QUEUE] Skipping duplicate trigger for '{title}'.")
+                        continue
+                    self._last_queued_key = dedup_key
+                    self._job_seq += 1
+                    job_id = self._job_seq
+
+                with self._pending_display_lock:
+                    self._queued_display_entries.append((job_id, title, npc_disp))
+
+                try:
+                    self._dialogue_queue.put_nowait(
+                        ("resolved_job", item_epoch, job_id, title, final_text, speaker_target, out_lang, triggered_at)
+                    )
+                    logger.info(f"[QUEUE] Queued '{title}' ({self._dialogue_queue.qsize()} in queue).")
+                except queue.Full:
+                    with self._pending_display_lock:
+                        self._queued_display_entries = [e for e in self._queued_display_entries if e[0] != job_id]
+                    self._emit_overlay("toast", message="Queue full (10 items)", duration=3.0, is_error=True)
+                    logger.warning("Dialogue queue is full (10 items) - wait for playback or press Pause to clear.")
+            except Exception as e:
+                logger.error(f"Error in OCR resolver worker: {e}")
+            finally:
+                if scan_id is not None:
+                    with self._pending_display_lock:
+                        self._pending_ocr_entries = [e for e in self._pending_ocr_entries if e[0] != scan_id]
+                    self._sync_overlay_queue()
+                self._ocr_pending_queue.task_done()
 
     def _speak_resolved_dialogue(
         self,
@@ -1236,20 +1806,32 @@ class LotroPipelineService:
         expected_epoch: Optional[int] = None,
         expected_item_id: Optional[int] = None,
         triggered_at: Optional[float] = None,
+        title: str = "",
     ):
         """Speaks resolved dialogue text cleanly unless canceled before start."""
         if self._is_canceled(expected_gen, expected_epoch, expected_item_id):
             logger.info("Dialogue trigger canceled before playback.")
             return
+        self._preempt_idle_pregen()
         extra_meta = None
         meta_map = getattr(self, "_dialogue_meta_by_key", None)
         if isinstance(meta_map, dict):
             with self._lock:
                 extra_meta = meta_map.get((final_text, speaker_target, active_tts_lang))
+        if not title and extra_meta and extra_meta.get("quest_title"):
+            title = str(extra_meta["quest_title"])
+        npc_disp, npc_id, npc_cat = self._resolve_npc_overlay_meta(speaker_target)
         with self._lock:
             owner = object()
             self._speech_owner = owner
             self._is_speaking = True
+        self._emit_overlay(
+            "now_playing",
+            title=title or "Dialogue",
+            npc=npc_disp,
+            npc_id=npc_id,
+            category=npc_cat,
+        )
         try:
             if self.narrator_mode:
                 logger.info(
@@ -1268,15 +1850,25 @@ class LotroPipelineService:
                 **speak_kwargs,
             )
         finally:
+            cleared_owner = False
             with self._lock:
                 if self._speech_owner is owner:
                     self._is_speaking = False
+                    cleared_owner = True
+            self._last_activity_ts = time.monotonic()
+            if cleared_owner:
+                self._emit_overlay("clear_now_playing")
+                if self._idle_pregen_enabled:
+                    self._idle_pregen_wake.set()
 
     def _dialogue_worker_loop(self):
-        """Sequentially processes queued screenshot/replay jobs in FIFO order for Queue Mode."""
-        while True:
+        """Sequentially processes queued screenshot/resolved/replay jobs in FIFO order for Queue Mode."""
+        while not self._shutdown_event.is_set():
             try:
-                item = self._dialogue_queue.get()
+                item = self._dialogue_queue.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            try:
                 item_id = None
                 try:
                     job_type = item[0]
@@ -1291,7 +1883,26 @@ class LotroPipelineService:
                         item_id = self._worker_item_seq
                         self._current_worker_item_id = item_id
 
-                    if job_type == "ocr_job":
+                    if job_type == "resolved_job":
+                        _, _, job_id, title, final_text, speaker_target, out_lang, triggered_at = item
+                        with self._pending_display_lock:
+                            self._queued_display_entries = [e for e in self._queued_display_entries if e[0] != job_id]
+                        self._sync_overlay_queue()
+                        with self._lock:
+                            self._last_dialogue = (final_text, speaker_target, out_lang)
+                        self._speak_resolved_dialogue(
+                            final_text,
+                            speaker_target,
+                            out_lang,
+                            triggered_at=triggered_at,
+                            expected_epoch=item_epoch,
+                            expected_item_id=item_id,
+                            title=title,
+                        )
+                        if self._dialogue_queue.empty():
+                            with self._lock:
+                                self._last_queued_key = None
+                    elif job_type == "ocr_job":
                         with self._lock:
                             if item_epoch != self._queue_epoch or self._skipped_worker_item_id == item_id:
                                 continue
@@ -1353,6 +1964,7 @@ class LotroPipelineService:
         the capture (Queue Mode) or interrupts and speaks immediately (Interrupt Mode).
         """
         triggered_at = time.monotonic()
+        self._preempt_idle_pregen()
         with self._lock:
             capture_epoch = self._queue_epoch
         if player_info is None:
@@ -1395,14 +2007,25 @@ class LotroPipelineService:
         if is_queue_mode:
             with self._lock:
                 if capture_epoch != self._queue_epoch:
+                    del screen_img
                     return
-                try:
-                    self._dialogue_queue.put_nowait((
-                        "ocr_job", capture_epoch, screen_img, active_client_lang,
-                        active_tts_lang, target_name, explicit_target, player_info, triggered_at,
-                    ))
-                except queue.Full:
-                    logger.warning("Dialogue queue is full (10 items) - wait for playback or press Pause to clear.")
+                self._scan_seq += 1
+                scan_id = self._scan_seq
+            with self._pending_display_lock:
+                self._pending_ocr_entries.append((scan_id, "Scanning...", ""))
+            self._sync_overlay_queue()
+            try:
+                self._ocr_pending_queue.put_nowait((
+                    capture_epoch, scan_id, screen_img, active_client_lang,
+                    active_tts_lang, target_name, explicit_target, player_info, triggered_at,
+                ))
+            except queue.Full:
+                del screen_img
+                with self._pending_display_lock:
+                    self._pending_ocr_entries = [e for e in self._pending_ocr_entries if e[0] != scan_id]
+                self._sync_overlay_queue()
+                self._emit_overlay("toast", message="Queue full — please wait", duration=3.0, is_error=True)
+                logger.warning("Dialogue queue is full (15 items) - wait for playback or press Pause to clear.")
             return
 
         # Stop/replay may have invalidated this frame while the OS was capturing.
@@ -1437,6 +2060,7 @@ class LotroPipelineService:
                     self._is_scanning = False
 
         if not resolved:
+            self._emit_overlay("toast", message="No quest detected — try again", duration=3.2, is_error=True)
             return
 
         final_text, speaker_target, out_lang = resolved
@@ -1503,27 +2127,47 @@ class LotroPipelineService:
 
         if self.speaker:
             self.speaker.stop()
+        self._emit_overlay("sub_clear")
 
         if remaining > 0:
             logger.info(f"[SKIP] Skipping current dialogue -> moving to next queued quest ({remaining} remaining).")
         else:
             logger.info("[SKIP] Current dialogue skipped (queue is now empty).")
 
+    def _drain_ocr_pending_queue(self) -> int:
+        drained = 0
+        while True:
+            try:
+                self._ocr_pending_queue.get_nowait()
+                self._ocr_pending_queue.task_done()
+                drained += 1
+            except queue.Empty:
+                break
+        return drained
+
     def force_stop(self):
         """Immediately halts any running dialogue playback, active scan, queue, and speech synthesis."""
+        self._preempt_idle_pregen()
         was_active = False
         drained = 0
         with self._lock:
-            drained = self._drain_dialogue_queue()
+            drained = self._drain_dialogue_queue() + self._drain_ocr_pending_queue()
             if drained > 0 or self._is_scanning or self._is_speaking or (self.speaker and self.speaker.is_speaking()):
                 was_active = True
             self._trigger_gen += 1
             self._queue_epoch += 1
+            self._last_queued_key = None
             self._is_speaking = False
             self._is_scanning = False
 
+        with self._pending_display_lock:
+            self._pending_ocr_entries.clear()
+            self._queued_display_entries.clear()
+
         if self.speaker:
             self.speaker.stop()
+        self._emit_overlay("clear_now_playing")
+        self._emit_overlay("queue", items=[])
 
         if was_active:
             if drained > 0:
@@ -1533,16 +2177,81 @@ class LotroPipelineService:
         else:
             logger.debug("Stop hotkey pressed (no dialogue currently playing).")
 
+    def _get_foreground_pid_win32(self) -> int:
+        if not sys.platform.startswith("win"):
+            return 0
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            _, _, u32 = _get_win32_security_apis()
+            fg_hwnd = u32.GetForegroundWindow()
+            if not fg_hwnd:
+                return 0
+            fg_pid = wintypes.DWORD(0)
+            u32.GetWindowThreadProcessId(fg_hwnd, ctypes.byref(fg_pid))
+            return int(fg_pid.value)
+        except Exception:
+            return 0
+
+    def _is_lotro_foreground(self) -> bool:
+        """Returns True if a LOTRO client window is currently focused (Windows); True fallback on other OS."""
+        if not sys.platform.startswith("win"):
+            return True
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            pid = self._get_foreground_pid_win32()
+            if not pid:
+                return False
+
+            k32, _, _ = _get_win32_security_apis()
+            h_proc = k32.OpenProcess(_WIN_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+            if h_proc:
+                try:
+                    buf = ctypes.create_unicode_buffer(512)
+                    size = wintypes.DWORD(len(buf))
+                    if k32.QueryFullProcessImageNameW(h_proc, 0, buf, ctypes.byref(size)):
+                        exe_name = Path(buf.value).name.lower()
+                        return exe_name in LOTRO_CLIENT_BINARIES
+                    return False
+                finally:
+                    k32.CloseHandle(h_proc)
+            return _lookup_lotro_proc_name_psutil(pid) is not None
+        except Exception:
+            return True
+
+    def _is_overlay_hotkey_allowed(self) -> bool:
+        """Allows overlay hotkeys only when LOTRO or the LOTRO-TTS GUI/Overlay process is focused."""
+        if not sys.platform.startswith("win"):
+            return True
+        pid = self._get_foreground_pid_win32()
+        if pid and self._gui_parent_pid and pid == self._gui_parent_pid:
+            return True
+        return self._is_lotro_foreground()
+
     def start_keyboard_listener(self):
-        """Starts background listener for Stop (default: Pause/Break) and optional Replay hotkeys."""
+        """Starts background listener for Stop, Replay, Skip, and focus-guarded Overlay hotkeys."""
         try:
             from pynput import keyboard
 
             stop_req_mods, stop_main_key = _parse_hotkey_spec(self.stop_hotkey)
             replay_req_mods, replay_main_key = _parse_hotkey_spec(self.replay_hotkey)
             skip_req_mods, skip_main_key = _parse_hotkey_spec(self.skip_hotkey)
+            ov_bindings = [
+                ("toggle_settings", *_parse_hotkey_spec(self.overlay_hotkeys.get("settings", ""))),
+                ("cycle_style", *_parse_hotkey_spec(self.overlay_hotkeys.get("style", ""))),
+                ("toggle_lock", *_parse_hotkey_spec(self.overlay_hotkeys.get("lock", ""))),
+                ("toggle_subtitles", *_parse_hotkey_spec(self.overlay_hotkeys.get("subtitles", ""))),
+                ("toggle_portrait", *_parse_hotkey_spec(self.overlay_hotkeys.get("portrait", ""))),
+            ]
             pressed_mods: set[str] = set()
             mod_lock = threading.Lock()
+
+            def _dispatch_overlay_action(action_name: str):
+                if self._is_overlay_hotkey_allowed():
+                    self._emit_overlay("action", action=action_name)
 
             def on_press(key):
                 mod = _get_modifier_name(key, keyboard)
@@ -1551,6 +2260,12 @@ class LotroPipelineService:
                         pressed_mods.add(mod)
                         return
                     mods_snapshot = frozenset(pressed_mods)
+
+                if self.gui_ipc:
+                    for action_name, req_mods, main_key in ov_bindings:
+                        if main_key and _key_matches_spec(key, mods_snapshot, req_mods, main_key, keyboard):
+                            threading.Thread(target=_dispatch_overlay_action, args=(action_name,), daemon=True).start()
+                            return
 
                 if _key_matches_spec(key, mods_snapshot, stop_req_mods, stop_main_key, keyboard):
                     threading.Thread(target=self.force_stop, daemon=True).start()
@@ -1572,6 +2287,7 @@ class LotroPipelineService:
             listener = keyboard.Listener(on_press=on_press, on_release=on_release)
             listener.daemon = True
             listener.start()
+            self._keyboard_listener = listener
             replay_note = (
                 f" | Replay Hotkey [{self.replay_hotkey.upper()}] -> Replay last"
                 if replay_main_key
@@ -1589,11 +2305,14 @@ class LotroPipelineService:
             logger.warning(f"Could not start global keyboard listener: {e}")
 
     def start_mouse_listener(self):
-        """Starts background listener for Middle Mouse Button (Button 3)."""
+        """Starts background listener for Middle Mouse Button (Button 3), focus-guarded on Windows."""
         try:
             from pynput import mouse
 
             def _handle_middle_click():
+                # Run focus check off the WH_MOUSE_LL hook thread so the OS cursor never stutters.
+                if not self._is_lotro_foreground():
+                    return
                 self._refresh_live_config()
                 if not self.queue_mode and (
                     self._is_scanning or self._is_speaking or (self.speaker and self.speaker.is_speaking())
@@ -1618,7 +2337,8 @@ class LotroPipelineService:
             listener = mouse.Listener(on_click=on_click)
             listener.daemon = True
             listener.start()
-            mode_desc = "Trigger / Queue TTS" if self.queue_mode else "Trigger / Stop TTS"
+            self._mouse_listener = listener
+            mode_desc = "Trigger / Queue TTS (LOTRO focused)" if self.queue_mode else "Trigger / Stop TTS (LOTRO focused)"
             logger.info(f"Global mouse listener activated: Middle Mouse Button (Mouse 3) -> {mode_desc}")
         except Exception as e:
             logger.warning(f"Could not start global mouse listener: {e}")
@@ -1630,7 +2350,10 @@ class LotroPipelineService:
         if len(fields) == 5:
             _, name, race, gender, player_class = fields
             if name and gender in ("M", "F"):
-                self.player_info = PlayerInfo(name, race, gender, player_class)
+                self._plugin_player_info = PlayerInfo(name, race, gender, player_class)
+                self._sync_effective_player_info()
+                if getattr(self, "gui_ipc", False):
+                    self._emit_player_info()
         return True
 
     def _check_pid_uipi_mismatch(self, pid: int, proc_name: Optional[str] = None) -> bool:
@@ -1719,8 +2442,78 @@ class LotroPipelineService:
         except Exception as e:
             logger.debug(f"Startup UIPI elevation scan failed: {e}")
 
+    def _is_gui_parent_alive(self) -> bool:
+        """Returns False if launched with --gui-ipc and the parent GUI process has exited."""
+        if not self.gui_ipc or not self._gui_parent_pid:
+            return True
+        try:
+            import psutil
+
+            proc = psutil.Process(self._gui_parent_pid)
+            if not proc.is_running() or proc.status() == psutil.STATUS_ZOMBIE:
+                return False
+            if (
+                self._gui_parent_create_time is not None
+                and abs(proc.create_time() - self._gui_parent_create_time) > 1.0
+            ):
+                return False
+            return True
+        except ImportError:
+            if sys.platform.startswith("win"):
+                try:
+                    import ctypes
+                    from ctypes import wintypes
+
+                    k32, _, _ = _get_win32_security_apis()
+                    h_proc = k32.OpenProcess(
+                        _WIN_PROCESS_QUERY_LIMITED_INFORMATION, False, int(self._gui_parent_pid)
+                    )
+                    if not h_proc:
+                        return False
+                    try:
+                        exit_code = wintypes.DWORD(0)
+                        if k32.GetExitCodeProcess(h_proc, ctypes.byref(exit_code)):
+                            return int(exit_code.value) == 259  # STILL_ACTIVE
+                    finally:
+                        k32.CloseHandle(h_proc)
+                except Exception:
+                    return True
+            return True
+        except Exception as e:
+            if type(e).__name__ in ("NoSuchProcess", "ZombieProcess"):
+                return False
+            return True
+
+    def _shutdown_resources(self):
+        """Idempotently closes listeners, idle pregen, speaker (incl. Qwen3 server), and OCR resources."""
+        if getattr(self, "_resources_closed", False):
+            return
+        self._resources_closed = True
+        self._shutdown_event.set()
+        self._idle_pregen_cancel.set()
+        self._idle_pregen_wake.set()
+        for listener_attr in ("_keyboard_listener", "_mouse_listener"):
+            listener = getattr(self, listener_attr, None)
+            if listener is not None:
+                try:
+                    listener.stop()
+                except Exception:
+                    pass
+                setattr(self, listener_attr, None)
+        if self.speaker:
+            try:
+                self.speaker.stop()
+                self.speaker.close()
+            except Exception:
+                pass
+        if self.screen_reader:
+            try:
+                self.screen_reader.close()
+            except Exception:
+                pass
+
     def start_gui_ipc_listener(self):
-        """Reads control commands (e.g. REPLAY) from redirected stdin when launched by the GUI."""
+        """Reads control commands (REPLAY, SKIP, STOP, IDLE_PREGEN, QUIT) from redirected stdin."""
         if not self.gui_ipc:
             return
 
@@ -1734,8 +2527,24 @@ class LotroPipelineService:
                         threading.Thread(target=self.skip_current, daemon=True).start()
                     elif cmd == "STOP":
                         threading.Thread(target=self.force_stop, daemon=True).start()
+                    elif cmd == "IDLE_PREGEN:1":
+                        self._idle_pregen_enabled = True
+                        self._idle_pregen_cancel.clear()
+                        self._idle_pregen_wake.set()
+                        logger.info("[IDLE PREGEN] Enabled live via GUI.")
+                    elif cmd == "IDLE_PREGEN:0":
+                        self._idle_pregen_enabled = False
+                        self._idle_pregen_cancel.set()
+                        logger.info("[IDLE PREGEN] Disabled live via GUI.")
+                    elif cmd in ("QUIT", "EXIT"):
+                        logger.info(f"GUI IPC {cmd} received; shutting down LOTRO-TTS Service cleanly...")
+                        self._shutdown_event.set()
+                        return
             except Exception:
                 pass
+            if not self._shutdown_event.is_set():
+                logger.info("GUI IPC stdin closed; shutting down LOTRO-TTS Service cleanly...")
+                self._shutdown_event.set()
 
         threading.Thread(target=ipc_loop, daemon=True).start()
 
@@ -1751,61 +2560,64 @@ class LotroPipelineService:
 
         last_uipi_check = time.monotonic()
 
-        while True:
-            try:
-                now = time.monotonic()
-                if now - last_uipi_check >= 2.0:
-                    last_uipi_check = now
-                    self.check_lotro_elevation_mismatch(check_foreground_only=True)
+        try:
+            while not self._shutdown_event.is_set():
+                try:
+                    now = time.monotonic()
+                    if now - last_uipi_check >= 2.0:
+                        last_uipi_check = now
+                        self.check_lotro_elevation_mismatch(check_foreground_only=True)
+                        if self.gui_ipc and not self._is_gui_parent_alive():
+                            logger.info("Parent LOTRO-TTS GUI process exited; shutting down LOTRO-TTS Service...")
+                            self._shutdown_event.set()
+                            break
 
-                if self.script_log_path.exists():
-                    stat = self.script_log_path.stat()
-                    identity = (stat.st_dev, stat.st_ino)
-                    if identity != self.log_identity or stat.st_size < self.last_log_pos:
-                        self.log_identity = identity
+                    if self.script_log_path.exists():
+                        stat = self.script_log_path.stat()
+                        identity = (stat.st_dev, stat.st_ino)
+                        if identity != self.log_identity or stat.st_size < self.last_log_pos:
+                            self.log_identity = identity
+                            self.last_log_pos = 0
+
+                        if stat.st_size > self.last_log_pos:
+                            with self.script_log_path.open("rb") as f:
+                                f.seek(self.last_log_pos)
+                                new_lines = f.read().split(b"\n")[:-1]
+
+                            for raw_line in new_lines:
+                                self.last_log_pos += len(raw_line) + 1
+                                line = raw_line.decode("utf-8", errors="replace").strip()
+                                if self._consume_player_info(line):
+                                    continue
+                                if line.startswith("TTS|"):
+                                    parts = line.split("|")
+                                    if len(parts) >= 3:
+                                        lang_code = parts[1].strip()
+                                        target_name = parts[2].strip()
+                                        self.last_detected_client_lang = lang_code
+                                        self.last_detected_target = target_name
+                                        threading.Thread(
+                                            target=self.handle_trigger, args=(lang_code, target_name, self.player_info), daemon=True
+                                        ).start()
+                                    elif len(parts) == 2:
+                                        lang_code = parts[1].strip()
+                                        self.last_detected_client_lang = lang_code
+                                        threading.Thread(
+                                            target=self.handle_trigger, args=(lang_code, "", self.player_info), daemon=True
+                                        ).start()
+                    else:
+                        self.log_identity = None
                         self.last_log_pos = 0
-
-                    if stat.st_size > self.last_log_pos:
-                        with self.script_log_path.open("rb") as f:
-                            f.seek(self.last_log_pos)
-                            new_lines = f.read().split(b"\n")[:-1]
-
-                        for raw_line in new_lines:
-                            self.last_log_pos += len(raw_line) + 1
-                            line = raw_line.decode("utf-8", errors="replace").strip()
-                            if self._consume_player_info(line):
-                                continue
-                            if line.startswith("TTS|"):
-                                parts = line.split("|")
-                                if len(parts) >= 3:
-                                    lang_code = parts[1].strip()
-                                    target_name = parts[2].strip()
-                                    self.last_detected_client_lang = lang_code
-                                    self.last_detected_target = target_name
-                                    threading.Thread(
-                                        target=self.handle_trigger, args=(lang_code, target_name, self.player_info), daemon=True
-                                    ).start()
-                                elif len(parts) == 2:
-                                    lang_code = parts[1].strip()
-                                    self.last_detected_client_lang = lang_code
-                                    threading.Thread(
-                                        target=self.handle_trigger, args=(lang_code, "", self.player_info), daemon=True
-                                    ).start()
-                else:
-                    self.log_identity = None
-                    self.last_log_pos = 0
-                time.sleep(poll_interval)
-            except KeyboardInterrupt:
-                logger.info("Stopping LOTRO-TTS Service...")
-                if self.speaker:
-                    self.speaker.stop()
-                    self.speaker.close()
-                if self.screen_reader:
-                    self.screen_reader.close()
-                break
-            except Exception as e:
-                logger.error(f"Error watching log: {e}")
-                time.sleep(1.0)
+                    time.sleep(poll_interval)
+                except KeyboardInterrupt:
+                    logger.info("Stopping LOTRO-TTS Service...")
+                    self._shutdown_event.set()
+                    break
+                except Exception as e:
+                    logger.error(f"Error watching log: {e}")
+                    time.sleep(1.0)
+        finally:
+            self._shutdown_resources()
 
 
 def get_default_lotro_documents_dir() -> Path:
@@ -2056,7 +2868,13 @@ def main():
     parser.add_argument(
         "--gui-ipc",
         action="store_true",
-        help="Read control commands (e.g. REPLAY, SKIP) from stdin when hosted by LOTRO-TTS GUI",
+        help="Read control commands (e.g. REPLAY, SKIP, QUIT) from stdin when hosted by LOTRO-TTS GUI",
+    )
+    parser.add_argument(
+        "--idle-pregen",
+        action="store_true",
+        default=None,
+        help="Enable opt-in background pre-generation of the current zone while idle",
     )
     args = parser.parse_args()
 
@@ -2073,6 +2891,8 @@ def main():
     configured_paragraph_pause_ms = 550
     configured_tts_engine = "omnivoice"
     configured_qwen_model = "0.6b"
+    configured_idle_pregen = False
+    configured_overlay_hotkeys: Dict[str, str] = {}
     if config_file.exists():
         try:
             cfg = json.loads(config_file.read_text(encoding="utf-8"))
@@ -2098,6 +2918,19 @@ def main():
                 configured_speed = int(cfg["speech_speed"])
             if "paragraph_pause_ms" in cfg:
                 configured_paragraph_pause_ms = max(0, min(3000, int(cfg["paragraph_pause_ms"])))
+            if "idle_pregen_enabled" in cfg:
+                configured_idle_pregen = bool(cfg["idle_pregen_enabled"])
+            ov_cfg = cfg.get("overlay")
+            if isinstance(ov_cfg, dict):
+                for hk_key, cfg_key in (
+                    ("settings", "settings_hotkey"),
+                    ("style", "style_hotkey"),
+                    ("lock", "lock_hotkey"),
+                    ("subtitles", "subtitles_hotkey"),
+                    ("portrait", "portrait_hotkey"),
+                ):
+                    if cfg_key in ov_cfg and ov_cfg[cfg_key] is not None:
+                        configured_overlay_hotkeys[hk_key] = str(ov_cfg[cfg_key]).lower().strip()
         except Exception:
             pass
 
@@ -2116,6 +2949,7 @@ def main():
         if args.paragraph_pause_ms is not None
         else configured_paragraph_pause_ms
     )
+    idle_pregen = configured_idle_pregen if args.idle_pregen is None else bool(args.idle_pregen)
 
     if args.client_lang and args.tts_lang:
         game_lang = args.client_lang.lower().strip()
@@ -2129,11 +2963,12 @@ def main():
 
     narrator_info = f" | Narrator Mode = [ENABLED: {narrator_voice}]" if narrator_mode else " | Narrator Mode = [DISABLED]"
     queue_info = " | Queue Mode = [ENABLED]" if queue_mode else " | Queue Mode = [DISABLED]"
+    idle_info = " | Idle Pre-Gen = [ENABLED]" if idle_pregen else ""
     replay_info = f" | Replay Hotkey = [{replay_hotkey.upper()}]" if replay_hotkey and replay_hotkey not in ("none", "off", "disabled") else ""
     skip_info = f" | Skip Hotkey = [{skip_hotkey.upper()}]" if skip_hotkey and skip_hotkey not in ("none", "off", "disabled") else ""
     engine_tag = f"Qwen3-TTS ({qwen_model.upper()})" if tts_engine == "qwen3" else "OmniVoice"
     logger.info(
-        f"Active Settings: Engine = [{engine_tag}] | Game Client = [{game_lang.upper()}] | TTS Speech = [{tts_lang.upper()}] | Stop Hotkey = [{stop_hotkey.upper()}]{replay_info}{skip_info} | Volume = [{volume}%] | Speed = [{speed}%]{queue_info}{narrator_info}"
+        f"Active Settings: Engine = [{engine_tag}] | Game Client = [{game_lang.upper()}] | TTS Speech = [{tts_lang.upper()}] | Stop Hotkey = [{stop_hotkey.upper()}]{replay_info}{skip_info} | Volume = [{volume}%] | Speed = [{speed}%]{queue_info}{narrator_info}{idle_info}"
     )
 
     service = LotroPipelineService(
@@ -2158,6 +2993,8 @@ def main():
         tts_engine=tts_engine,
         qwen_backend=args.qwen_backend,
         qwen_model=qwen_model,
+        idle_pregen=idle_pregen,
+        overlay_hotkeys=configured_overlay_hotkeys,
     )
     service.watch_script_log()
 

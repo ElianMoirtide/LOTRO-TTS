@@ -11,7 +11,9 @@ Supports two zero-shot voice cloning backends behind one unified interface:
 from __future__ import annotations
 
 import atexit
+import base64
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -24,7 +26,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Optional
+from typing import Iterator, Optional
 
 import numpy as np
 import soundfile as sf
@@ -62,6 +64,37 @@ HF_MODEL_IDS = {
     "0.6b": "Qwen/Qwen3-TTS-12Hz-0.6B-Base",
     "1.7b": "Qwen/Qwen3-TTS-12Hz-1.7B-Base",
 }
+
+
+_QWEN_REF_HASH_CACHE: dict[tuple[str, int, int], str] = {}
+_QWEN_REF_HASH_LOCK = threading.Lock()
+
+
+def _ref_file_fingerprint(path: Path) -> str:
+    """Stable 10-char MD5 content hash of a voice reference file (survives update mtime changes)."""
+    try:
+        p = Path(path)
+        st = p.stat()
+        key = (str(p), st.st_mtime_ns, st.st_size)
+    except OSError:
+        return "missing"
+    with _QWEN_REF_HASH_LOCK:
+        cached = _QWEN_REF_HASH_CACHE.get(key)
+        if cached is not None:
+            return cached
+    try:
+        h = hashlib.md5()
+        with p.open("rb") as f:
+            for chunk in iter(lambda: f.read(65536), b""):
+                h.update(chunk)
+        sig = h.hexdigest()[:10]
+    except OSError:
+        return "missing"
+    with _QWEN_REF_HASH_LOCK:
+        if len(_QWEN_REF_HASH_CACHE) > 2048:
+            _QWEN_REF_HASH_CACHE.clear()
+        _QWEN_REF_HASH_CACHE[key] = sig
+    return sig
 
 
 def map_qwen_language(lang: str | None) -> str:
@@ -230,6 +263,7 @@ class BaseQwen3Backend:
     model_size: str = "0.6b"
     device_label: str = "cpu"
     sample_rate: int = TARGET_SAMPLE_RATE
+    supports_streaming: bool = False
 
     def warmup(self) -> None:
         pass
@@ -247,6 +281,18 @@ class BaseQwen3Backend:
     ) -> np.ndarray:
         raise NotImplementedError
 
+    def synthesize_stream(
+        self,
+        text: str,
+        voice_handle: object,
+        lang: str,
+        seed: Optional[int] = None,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> Iterator[np.ndarray]:
+        wav = self.synthesize(text=text, voice_handle=voice_handle, lang=lang, speed=1.0, seed=seed)
+        if wav.size > 0:
+            yield wav
+
     def clear_vram_cache(self) -> None:
         pass
 
@@ -259,9 +305,11 @@ class AudioCppBackend(BaseQwen3Backend):
     Runs Qwen3-TTS GGUF via a local managed `audiocpp_server` process over HTTP (127.0.0.1).
     Converts authentic LOTRO `.ogg` reference clips to 24 kHz mono WAV in `cache/audiocpp_voices/`
     and maintains `prompt_text` so audio.cpp can clone any NPC voice cleanly.
+    Supports persistent HTTP keep-alive and incremental SSE PCM streaming for ultra-low TTFA.
     """
 
     backend_name = "audiocpp"
+    supports_streaming = True
 
     def __init__(
         self,
@@ -305,11 +353,40 @@ class AudioCppBackend(BaseQwen3Backend):
         self._load_existing_prompt_text()
 
         self._proc: Optional[subprocess.Popen] = None
+        self._http_lock = threading.Lock()
+        self._http_conn: Optional[http.client.HTTPConnection] = None
         self._config_path = self.base_dir / "cache" / f"audiocpp_server_{os.getpid()}.json"
         self._log_path = self.base_dir / "cache" / "audiocpp_server.log"
 
         self._start_server()
         atexit.register(self.close)
+
+    def _sampling_defaults(self) -> dict[str, object]:
+        """Returns EOS-stable, low-variance sampling defaults tuned per model size."""
+        if self.model_size == "1.7b":
+            return {
+                "seed": 42,
+                "temperature": 0.55,
+                "top_p": 0.88,
+                "top_k": 35,
+                "subtalker_do_sample": True,
+                "subtalker_temperature": 0.30,
+                "subtalker_top_p": 0.82,
+                "subtalker_top_k": 18,
+                "repetition_penalty": 1.06,
+            }
+        # 0.6B stalls on EOS at overly low temperatures (0.40); 0.70 + rep 1.08 keeps crisp EOS & voice quality.
+        return {
+            "seed": 42,
+            "temperature": 0.70,
+            "top_p": 0.90,
+            "top_k": 40,
+            "subtalker_do_sample": True,
+            "subtalker_temperature": 0.35,
+            "subtalker_top_p": 0.85,
+            "subtalker_top_k": 20,
+            "repetition_penalty": 1.08,
+        }
 
     def _load_existing_prompt_text(self) -> None:
         if not self.prompt_text_path.is_file():
@@ -331,14 +408,25 @@ class AudioCppBackend(BaseQwen3Backend):
         os.replace(tmp, self.prompt_text_path)
 
     def _start_server(self) -> None:
-        cpu_threads = max(2, min(8, (os.cpu_count() or 4) // 2))
+        n_logical = os.cpu_count() or 4
+        # Match physical P-cores on hybrid/SMT CPUs (avoids slow E-core barrier stalls in ggml-cpu).
+        cpu_threads = max(2, min(8, n_logical // 2 if n_logical >= 8 else n_logical))
         session_options: dict[str, object] = {
-            "qwen3_tts.voice_prompt_cache_slots": 32,
+            "qwen3_tts.voice_prompt_cache_slots": 64,
         }
         if self.hw_backend == "cuda":
             session_options["qwen3_tts.perf_mode"] = "cuda_perf"
         elif self.hw_backend == "vulkan":
             session_options["qwen3_tts.perf_mode"] = "flash_attention"
+            session_options["qwen3_tts.packed_projections"] = True
+            session_options["qwen3_tts.kv_cache_write"] = "optimized"
+            session_options["qwen3_tts.stream_decoder"] = "stateful"
+        elif self.hw_backend == "cpu":
+            # Keep f32 KV & conv weights on CPU for rock-solid EOS while enabling fused projections & stateful streaming.
+            session_options["qwen3_tts.packed_projections"] = True
+            session_options["qwen3_tts.kv_cache_write"] = "optimized"
+            session_options["qwen3_tts.attention"] = "flash"
+            session_options["qwen3_tts.stream_decoder"] = "stateful"
 
         cfg = {
             "host": "127.0.0.1",
@@ -357,19 +445,9 @@ class AudioCppBackend(BaseQwen3Backend):
                     "family": "qwen3_tts",
                     "path": self.gguf_path.resolve().as_posix(),
                     "task": "tts",
-                    "mode": "offline",
+                    "mode": "streaming",
                     "session_options": session_options,
-                    "default_request_options": {
-                        "seed": 42,
-                        "temperature": 0.40,
-                        "top_p": 0.85,
-                        "top_k": 25,
-                        "subtalker_do_sample": True,
-                        "subtalker_temperature": 0.25,
-                        "subtalker_top_p": 0.80,
-                        "subtalker_top_k": 15,
-                        "repetition_penalty": 1.05,
-                    },
+                    "default_request_options": self._sampling_defaults(),
                 }
             ],
         }
@@ -440,9 +518,9 @@ class AudioCppBackend(BaseQwen3Backend):
         Returns (voice_handle_dict, ref_duration_seconds).
         """
         ref_audio_path = Path(ref_audio_path)
-        ref_mtime = int(ref_audio_path.stat().st_mtime) if ref_audio_path.exists() else 0
+        ref_sig = _ref_file_fingerprint(ref_audio_path)
         clean_text = " ".join((ref_text or "").strip().split())
-        sig = hashlib.md5(f"{ref_lang}_{voice_id}_{ref_mtime}_{clean_text}".encode("utf-8")).hexdigest()[:10]
+        sig = hashlib.md5(f"{ref_lang}_{voice_id}_{ref_sig}_{clean_text}".encode("utf-8")).hexdigest()[:10]
         safe_id = "".join(ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in f"{ref_lang}_{voice_id}")
         voice_key = f"{safe_id}_{sig}"
 
@@ -489,6 +567,84 @@ class AudioCppBackend(BaseQwen3Backend):
             self._staged_voices[voice_key] = (voice_key_v2, wav_path, clean_text, dur)
             return {"voice_key": voice_key_v2, "wav_path": wav_path, "ref_text": clean_text, "ref_lang": ref_lang}, dur
 
+    def _build_speech_request(
+        self,
+        text: str,
+        voice_handle: dict,
+        lang: str,
+        seed: Optional[int] = None,
+        streaming: bool = False,
+        force_inline_ref: bool = False,
+    ) -> dict:
+        qwen_lang = map_qwen_language(lang)
+        # Bound max_tokens (~12 codec frames/sec) tightly enough that a rare EOS stall cannot hang for minutes.
+        est_max_tokens = max(80, min(640, int(len(text or "") * 2.2) + 64))
+        options = self._sampling_defaults()
+        options.update({
+            "language": qwen_lang,
+            "x_vector_only_mode": not bool(voice_handle["ref_text"]),
+            "max_tokens": est_max_tokens,
+        })
+        if voice_handle["ref_text"]:
+            options["reference_text"] = voice_handle["ref_text"]
+        if seed is not None:
+            options["seed"] = int(seed)
+        if streaming:
+            options["stream_chunk_policy"] = "grow"
+            options["stream_frames_per_event"] = 12
+
+        payload: dict[str, object] = {
+            "model": "qwen3-clone",
+            "input": text,
+            "response_format": "pcm" if streaming else "wav",
+            "options": options,
+        }
+        if streaming:
+            payload["stream_format"] = "sse"
+        if force_inline_ref:
+            payload["voice_ref"] = Path(voice_handle["wav_path"]).resolve().as_posix()
+        elif voice_handle.get("voice_ref"):
+            payload["voice_ref"] = Path(voice_handle["voice_ref"]).resolve().as_posix()
+        else:
+            payload["voice"] = voice_handle["voice_key"]
+        return payload
+
+    def _ensure_server_running(self) -> None:
+        if self._proc is None or self._proc.poll() is not None:
+            print("[Qwen3-TTS] audio.cpp server is not running; restarting automatically...", flush=True)
+            self._reset_http_conn()
+            self._start_server()
+
+    def _reset_http_conn(self) -> None:
+        conn = self._http_conn
+        self._http_conn = None
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def _post_wav_keepalive(self, payload: dict) -> tuple[int, bytes]:
+        body = json.dumps(payload).encode("utf-8")
+        headers = {"Content-Type": "application/json", "Connection": "keep-alive"}
+        with self._http_lock:
+            for attempt in range(2):
+                if self._http_conn is None:
+                    self._http_conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=120.0)
+                try:
+                    self._http_conn.request("POST", "/v1/audio/speech", body=body, headers=headers)
+                    resp = self._http_conn.getresponse()
+                    data = resp.read()
+                    status = resp.status
+                    if resp.will_close:
+                        self._reset_http_conn()
+                    return status, data
+                except (http.client.HTTPException, OSError):
+                    self._reset_http_conn()
+                    if attempt == 1:
+                        raise
+        raise RuntimeError("audiocpp_server HTTP keep-alive failed")
+
     def synthesize(
         self,
         text: str,
@@ -500,78 +656,18 @@ class AudioCppBackend(BaseQwen3Backend):
         if not isinstance(voice_handle, dict):
             raise ValueError("Invalid voice_handle for AudioCppBackend")
 
-        # Auto-recover if audiocpp_server ever exited unexpectedly
-        if self._proc is None or self._proc.poll() is not None:
-            print("[Qwen3-TTS] audio.cpp server is not running; restarting automatically...", flush=True)
-            self._start_server()
-
-        qwen_lang = map_qwen_language(lang)
-        # Bound max_tokens (~12 codec frames/sec) so an occasional EOS stall cannot hang for minutes.
-        est_max_tokens = max(120, min(1024, int(len(text or "") * 2.6) + 96))
-        options = {
-            "language": qwen_lang,
-            "x_vector_only_mode": not bool(voice_handle["ref_text"]),
-            "max_tokens": est_max_tokens,
-            "temperature": 0.40,
-            "top_p": 0.85,
-            "top_k": 25,
-            "subtalker_do_sample": True,
-            "subtalker_temperature": 0.25,
-            "subtalker_top_p": 0.80,
-            "subtalker_top_k": 15,
-            "repetition_penalty": 1.05,
-        }
-        if voice_handle["ref_text"]:
-            options["reference_text"] = voice_handle["ref_text"]
-        if seed is not None:
-            options["seed"] = int(seed)
-
-        payload = {
-            "model": "qwen3-clone",
-            "input": text,
-            "response_format": "wav",
-            "options": options,
-        }
-        if voice_handle.get("voice_ref"):
-            payload["voice_ref"] = Path(voice_handle["voice_ref"]).resolve().as_posix()
-        else:
-            payload["voice"] = voice_handle["voice_key"]
-        body = json.dumps(payload).encode("utf-8")
-        req = urllib.request.Request(
-            f"{self.base_url}/v1/audio/speech",
-            data=body,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-
-        try:
-            with urllib.request.urlopen(req, timeout=120.0) as resp:
-                wav_bytes = resp.read()
-        except urllib.error.HTTPError as e:
+        self._ensure_server_running()
+        payload = self._build_speech_request(text, voice_handle, lang, seed=seed, streaming=False)
+        status, wav_bytes = self._post_wav_keepalive(payload)
+        if status in (400, 404, 422):
             # Fallback: try inline voice_ref + reference_text in case server didn't reload voice_dir
-            err_body = ""
-            try:
-                err_body = e.read().decode("utf-8", errors="ignore")
-            except Exception:
-                pass
-            if e.code in (400, 404, 422):
-                fallback_payload = {
-                    "model": "qwen3-clone",
-                    "input": text,
-                    "voice_ref": Path(voice_handle["wav_path"]).resolve().as_posix(),
-                    "response_format": "wav",
-                    "options": options,
-                }
-                req2 = urllib.request.Request(
-                    f"{self.base_url}/v1/audio/speech",
-                    data=json.dumps(fallback_payload).encode("utf-8"),
-                    headers={"Content-Type": "application/json"},
-                    method="POST",
-                )
-                with urllib.request.urlopen(req2, timeout=120.0) as resp2:
-                    wav_bytes = resp2.read()
-            else:
-                raise RuntimeError(f"audiocpp_server HTTP {e.code}: {err_body}") from e
+            fallback_payload = self._build_speech_request(
+                text, voice_handle, lang, seed=seed, streaming=False, force_inline_ref=True
+            )
+            status, wav_bytes = self._post_wav_keepalive(fallback_payload)
+        if status != 200:
+            err_body = wav_bytes.decode("utf-8", errors="ignore")
+            raise RuntimeError(f"audiocpp_server HTTP {status}: {err_body}")
 
         wav, sr = sf.read(io.BytesIO(wav_bytes), dtype="float32")
         if wav.ndim > 1:
@@ -582,7 +678,82 @@ class AudioCppBackend(BaseQwen3Backend):
             wav = _apply_speed_stretch(wav, speed, TARGET_SAMPLE_RATE)
         return wav.astype(np.float32, copy=False)
 
+    def synthesize_stream(
+        self,
+        text: str,
+        voice_handle: object,
+        lang: str,
+        seed: Optional[int] = None,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> Iterator[np.ndarray]:
+        """
+        Streams decoded 24 kHz float32 PCM deltas incrementally from audiocpp_server over SSE.
+        Aborts cleanly and closes the socket immediately when cancel_event is set.
+        """
+        if not isinstance(voice_handle, dict):
+            raise ValueError("Invalid voice_handle for AudioCppBackend")
+
+        self._ensure_server_running()
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream",
+            "Connection": "close",
+        }
+
+        def _open_stream(force_inline: bool):
+            payload = self._build_speech_request(
+                text, voice_handle, lang, seed=seed, streaming=True, force_inline_ref=force_inline
+            )
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=120.0)
+            conn.request("POST", "/v1/audio/speech", body=json.dumps(payload).encode("utf-8"), headers=headers)
+            return conn, conn.getresponse()
+
+        conn, resp = _open_stream(False)
+        try:
+            if resp.status in (400, 404, 422):
+                resp.read()
+                conn.close()
+                conn, resp = _open_stream(True)
+            if resp.status != 200:
+                err_body = resp.read().decode("utf-8", errors="ignore")
+                raise RuntimeError(f"audiocpp_server SSE HTTP {resp.status}: {err_body}")
+
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    break
+                raw_line = resp.readline()
+                if not raw_line:
+                    break
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line or not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    break
+                ev = json.loads(data)
+                ev_type = ev.get("type")
+                if ev_type == "speech.audio.delta":
+                    b64 = ev.get("audio")
+                    if not b64:
+                        continue
+                    pcm_bytes = base64.b64decode(b64)
+                    if len(pcm_bytes) >= 2:
+                        # Ensure even byte count for int16 view
+                        usable = len(pcm_bytes) - (len(pcm_bytes) % 2)
+                        delta = np.frombuffer(pcm_bytes[:usable], dtype="<i2").astype(np.float32) * (1.0 / 32768.0)
+                        if delta.size > 0:
+                            yield delta
+                elif ev_type == "error":
+                    msg = ev.get("error", {}).get("message", json.dumps(ev))
+                    raise RuntimeError(f"audiocpp_server SSE error: {msg}")
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
     def close(self) -> None:
+        self._reset_http_conn()
         proc = self._proc
         self._proc = None
         if proc is not None and proc.poll() is None:
@@ -630,7 +801,24 @@ class PyTorchQwenBackend(BaseQwen3Backend):
         req = (requested_device or "auto").lower().strip()
         if req == "cpu" or not torch.cuda.is_available():
             self.device = "cpu"
+            torch.set_flush_denormal(True)
+            # Auto-probe CPU bfloat16 vs float32 (2x lower RAM bandwidth on AVX-512 BF16 / AMX / oneDNN CPUs)
             self.dtype = torch.float32
+            try:
+                a_f = torch.randn(192, 1024, dtype=torch.float32)
+                b_f = torch.randn(1024, 3072, dtype=torch.float32)
+                a_b, b_b = a_f.to(torch.bfloat16), b_f.to(torch.bfloat16)
+                _ = a_f @ b_f; _ = a_b @ b_b
+                t0 = time.perf_counter()
+                for _ in range(6): _ = a_f @ b_f
+                t_fp32 = time.perf_counter() - t0
+                t0 = time.perf_counter()
+                for _ in range(6): _ = a_b @ b_b
+                t_bf16 = time.perf_counter() - t0
+                if t_bf16 < t_fp32 * 0.95:
+                    self.dtype = torch.bfloat16
+            except Exception:
+                self.dtype = torch.float32
         else:
             self.device = "cuda:0"
             if getattr(torch.version, "hip", None):
@@ -666,10 +854,10 @@ class PyTorchQwenBackend(BaseQwen3Backend):
 
     def prepare_voice(self, voice_id: str, ref_lang: str, ref_audio_path: Path, ref_text: str) -> tuple[object, float]:
         ref_audio_path = Path(ref_audio_path)
-        ref_mtime = int(ref_audio_path.stat().st_mtime) if ref_audio_path.exists() else 0
+        ref_sig = _ref_file_fingerprint(ref_audio_path)
         clean_text = " ".join((ref_text or "").strip().split())
         text_sig = hashlib.md5(clean_text.encode("utf-8")).hexdigest()[:8]
-        cache_key = f"{self.engine_version}_{self.model_size}_{ref_lang}_{voice_id}_{ref_mtime}_{text_sig}"
+        cache_key = f"{self.engine_version}_{self.model_size}_{ref_lang}_{voice_id}_{ref_sig}_{text_sig}"
 
         with self._prompt_lock:
             if cache_key in self._prompt_cache:

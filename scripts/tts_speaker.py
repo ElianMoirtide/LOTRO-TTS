@@ -8,6 +8,7 @@ import os
 import re
 import sys
 import json
+import math
 import time
 import hashlib
 import shutil
@@ -79,11 +80,157 @@ except ImportError:
     normalize_backend_choice = lambda b: (b or "audiocpp").strip().lower()
     normalize_model_size = lambda m: "1.7b" if "1.7" in str(m or "") else "0.6b"
 
+try:
+    from omnivoice_audiocpp import (
+        OmniVoiceAudioCppBackend,
+        can_use_omnivoice_audiocpp,
+    )
+except ImportError:
+    OmniVoiceAudioCppBackend = None
+    can_use_omnivoice_audiocpp = lambda base_dir, device: False
+
 # Voice prompts are reusable across changes to the waveform trimming rules.
 SPEAKER_ENGINE_VERSION = "v8"
 WAV_CACHE_VERSION = "v18"
 QWEN_ENGINE_VERSION = "qwen3_v2"
 QWEN_WAV_CACHE_VERSION = "qwen3_v11"
+
+_REF_HASH_CACHE: dict[tuple[str, int, int], str] = {}
+_REF_HASH_LOCK = threading.Lock()
+_CACHE_MANAGED_NAME_RE = re.compile(r"^(?:v\d+_|qwen3_v\d+_|[0-9a-f]{32}\.)", re.IGNORECASE)
+
+
+def _ref_file_fingerprint(path: Path) -> str:
+    """
+    Returns a stable 10-char MD5 content hash of a reference audio file, memoized by (path, mtime_ns, size).
+    Unlike raw st_mtime, content hashes survive auto-updates (ZIP extract / robocopy) whenever bytes are unchanged,
+    while immediately invalidating the cache if a voice clip is genuinely replaced.
+    """
+    try:
+        p = Path(path)
+        st = p.stat()
+        key = (str(p), st.st_mtime_ns, st.st_size)
+    except OSError:
+        return "missing"
+    with _REF_HASH_LOCK:
+        cached = _REF_HASH_CACHE.get(key)
+        if cached is not None:
+            return cached
+    try:
+        h = hashlib.md5()
+        with p.open("rb") as f:
+            for chunk in iter(lambda: f.read(65536), b""):
+                h.update(chunk)
+        sig = h.hexdigest()[:10]
+    except OSError:
+        return "missing"
+    with _REF_HASH_LOCK:
+        if len(_REF_HASH_CACHE) > 2048:
+            _REF_HASH_CACHE.clear()
+        _REF_HASH_CACHE[key] = sig
+    return sig
+
+
+def get_cache_stats(base_dir: Path) -> dict:
+    """Inspects cache/audio, cache/subtitles, cache/sentence_chunks, and cache/prompts for current vs outdated size."""
+    base_dir = Path(base_dir)
+    active_audio_prefixes = (f"{WAV_CACHE_VERSION}_", f"{QWEN_WAV_CACHE_VERSION}_")
+    active_prompt_prefixes = (f"{SPEAKER_ENGINE_VERSION}_", f"{QWEN_ENGINE_VERSION}_")
+
+    stats = {
+        "audio_files": 0,
+        "subtitle_files": 0,
+        "chunk_files": 0,
+        "prompt_files": 0,
+        "total_bytes": 0,
+        "outdated_files": 0,
+        "outdated_bytes": 0,
+    }
+
+    checks = (
+        ("audio", "audio_files", active_audio_prefixes),
+        ("subtitles", "subtitle_files", active_audio_prefixes),
+        ("sentence_chunks", "chunk_files", active_audio_prefixes),
+        ("prompts", "prompt_files", active_prompt_prefixes),
+    )
+    for sub, count_key, valid_prefixes in checks:
+        d = base_dir / "cache" / sub
+        if not d.is_dir():
+            continue
+        try:
+            for entry in d.iterdir():
+                if not entry.is_file():
+                    continue
+                try:
+                    sz = entry.stat().st_size
+                except OSError:
+                    continue
+                stats[count_key] += 1
+                stats["total_bytes"] += sz
+                name = entry.name
+                if _CACHE_MANAGED_NAME_RE.match(name) and not name.startswith(valid_prefixes):
+                    stats["outdated_files"] += 1
+                    stats["outdated_bytes"] += sz
+        except OSError:
+            pass
+
+    stats["total_mb"] = round(stats["total_bytes"] / (1024.0 * 1024.0), 1)
+    stats["outdated_mb"] = round(stats["outdated_bytes"] / (1024.0 * 1024.0), 1)
+    return stats
+
+
+def cleanup_cache(base_dir: Path, mode: str = "outdated") -> dict:
+    """
+    Removes either outdated cache versions ('outdated') or all generated audio/subtitle/chunk caches ('all').
+    Never touches unrelated user files or portraits.
+    """
+    base_dir = Path(base_dir)
+    mode = (mode or "outdated").strip().lower()
+    active_audio_prefixes = (f"{WAV_CACHE_VERSION}_", f"{QWEN_WAV_CACHE_VERSION}_")
+    active_prompt_prefixes = (f"{SPEAKER_ENGINE_VERSION}_", f"{QWEN_ENGINE_VERSION}_")
+
+    removed_files = 0
+    removed_bytes = 0
+
+    targets = [
+        (base_dir / "cache" / "audio", active_audio_prefixes, True),
+        (base_dir / "cache" / "subtitles", active_audio_prefixes, True),
+        (base_dir / "cache" / "sentence_chunks", active_audio_prefixes, True),
+        (base_dir / "cache" / "prompts", active_prompt_prefixes, False),
+    ]
+    for d, valid_prefixes, include_in_all in targets:
+        if not d.is_dir():
+            continue
+        try:
+            for entry in list(d.iterdir()):
+                if not entry.is_file():
+                    continue
+                name = entry.name
+                if not _CACHE_MANAGED_NAME_RE.match(name):
+                    continue
+                should_delete = False
+                if mode == "all":
+                    should_delete = include_in_all or (not name.startswith(valid_prefixes))
+                else:
+                    should_delete = not name.startswith(valid_prefixes)
+                if not should_delete:
+                    continue
+                try:
+                    sz = entry.stat().st_size
+                    entry.unlink()
+                    removed_files += 1
+                    removed_bytes += sz
+                except OSError:
+                    pass
+        except OSError:
+            pass
+
+    return {
+        "mode": mode,
+        "removed_files": removed_files,
+        "removed_bytes": removed_bytes,
+        "removed_mb": round(removed_bytes / (1024.0 * 1024.0), 1),
+    }
 
 
 def _norm_npc_key(name: str | None) -> str:
@@ -401,11 +548,123 @@ def _split_narration_segments(text: str) -> list[tuple[str, bool]]:
     return merged if len({nr for _, nr in merged}) > 1 else []
 
 
+def _detect_opus_support() -> bool:
+    """Returns True if libsndfile supports encoding OGG/Opus natively."""
+    try:
+        return bool(sf.check_format("OGG", "OPUS"))
+    except Exception:
+        return False
+
+
+OPUS_CACHE_SUPPORTED = _detect_opus_support()
+
+
+def _write_audio_cache(path: Path, audio_data: np.ndarray, sample_rate: int = 24000):
+    """Writes audio atomically to disk, encoding .ogg as Opus (when supported) or WAV."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    is_ogg = path.suffix.lower() == ".ogg" and OPUS_CACHE_SUPPORTED
+    tmp_suffix = ".tmp.ogg" if is_ogg else ".tmp.wav"
+    tmp_path = path.with_name(f".{path.stem}.{os.getpid()}.{threading.get_ident()}{tmp_suffix}")
+    try:
+        if is_ogg:
+            sf.write(str(tmp_path), audio_data, sample_rate, format="OGG", subtype="OPUS")
+        else:
+            sf.write(str(tmp_path), audio_data, sample_rate, format="WAV")
+        os.replace(str(tmp_path), str(path))
+    finally:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+
+def _write_subtitle_timings(path: Path, entries: list[dict]):
+    """Writes sentence-level subtitle timing sidecar atomically to disk (preserving t, d, text, narr)."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = []
+    for e in entries:
+        txt = str(e.get("text", "")).strip()
+        if not txt:
+            continue
+        item = {"t": round(float(e.get("t", 0.0)), 3), "text": txt}
+        if "d" in e and e["d"] is not None:
+            item["d"] = round(max(0.15, float(e["d"])), 3)
+        if e.get("narr"):
+            item["narr"] = True
+        payload.append(item)
+    tmp_path = path.with_name(f".{path.stem}.{os.getpid()}.{threading.get_ident()}.tmp.json")
+    try:
+        tmp_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        os.replace(str(tmp_path), str(path))
+    finally:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+
+def _estimate_proportional_subtitles(sentences: list[str], total_dur: float, narr_flags: list[bool] | None = None) -> list[dict]:
+    """Estimates per-sentence start timestamps and durations proportionally when no timing sidecar exists."""
+    pairs = []
+    for idx, s in enumerate(sentences):
+        clean_s = (s or "").strip()
+        if clean_s:
+            is_n = bool(narr_flags[idx]) if (narr_flags and idx < len(narr_flags)) else False
+            pairs.append((clean_s, is_n))
+    if not pairs:
+        return []
+    weights = [max(len(s), 1) for s, _ in pairs]
+    total_w = float(sum(weights))
+    dur = max(float(total_dur), 0.1)
+    entries = []
+    t = 0.0
+    for (s, is_n), w in zip(pairs, weights):
+        chunk_dur = dur * (w / total_w)
+        entry = {"t": round(t, 3), "d": round(max(0.15, chunk_dur), 3), "text": s}
+        if is_n:
+            entry["narr"] = True
+        entries.append(entry)
+        t += chunk_dur
+    return entries
+
+
+def _get_windows_default_audio_output() -> str | None:
+    """Returns the current Windows default WaveOut device name (truncated to 31 chars), or None."""
+    if not sys.platform.startswith("win"):
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class WAVEOUTCAPSW(ctypes.Structure):
+            _fields_ = [
+                ("wMid", wintypes.WORD),
+                ("wPid", wintypes.WORD),
+                ("vDriverVersion", wintypes.UINT),
+                ("szPname", wintypes.WCHAR * 32),
+                ("dwFormats", wintypes.DWORD),
+                ("wChannels", wintypes.WORD),
+                ("wReserved1", wintypes.WORD),
+                ("dwSupport", wintypes.DWORD),
+            ]
+
+        winmm = ctypes.WinDLL("winmm")
+        caps = WAVEOUTCAPSW()
+        if winmm.waveOutGetDevCapsW(0, ctypes.byref(caps), ctypes.sizeof(caps)) == 0:
+            return caps.szPname.strip()
+    except Exception:
+        pass
+    return None
+
+
 class WarmAudioPlayer:
     """
     Persistent real-time audio stream player. Keeps an active WASAPI/ALSA/PulseAudio
     OutputStream streaming continuous silence when idle, eliminating the 15-40ms stream
-    negotiation/open latency when speech chunks arrive. Supports instantaneous thread-safe cancellation.
+    negotiation/open latency when speech chunks arrive. Supports instantaneous thread-safe
+    cancellation and deadlock-free Windows default audio output device switching.
     """
     def __init__(self, sample_rate=24000):
         import queue
@@ -418,19 +677,82 @@ class WarmAudioPlayer:
         self.first_block_at = None
         self._current_chunk = None
         self._current_offset = 0
+        self._queued_samples = 0
         self._lock = threading.Lock()
+        self._reinit_lock = threading.Lock()
+        self._device_name = _get_windows_default_audio_output()
+        self._last_dev_check = 0.0
+        self._open_stream()
+
+    def _open_stream(self):
         try:
             import sounddevice as sd
-            self.stream = sd.OutputStream(
+            stream = sd.OutputStream(
                 samplerate=self.sample_rate,
                 channels=1,
                 dtype="float32",
                 callback=self._callback
             )
-            self.stream.start()
-            self._active = True
+            stream.start()
+            with self._lock:
+                self.stream = stream
+                self._active = True
         except Exception:
-            self._active = False
+            with self._lock:
+                self.stream = None
+                self._active = False
+
+    def _ensure_current_output_device(self, force: bool = False):
+        """Reinitializes PortAudio and reopens OutputStream if Windows default audio output changed."""
+        if not sys.platform.startswith("win"):
+            return
+        with self._reinit_lock:
+            now = time.monotonic()
+            with self._lock:
+                cur_stream = self.stream
+                stream_ok = self._active and cur_stream is not None and getattr(cur_stream, "active", False)
+            if not force and stream_ok and (now - self._last_dev_check) < 0.5:
+                return
+            self._last_dev_check = now
+            cur_dev = _get_windows_default_audio_output()
+            changed = bool(cur_dev and self._device_name and cur_dev != self._device_name)
+            if stream_ok and not changed:
+                return
+
+            # Detach stream & clear playback buffers under _lock, then stop/reinit OUTSIDE _lock
+            # so PortAudio's callback thread can never deadlock against stream.stop().
+            with self._lock:
+                while not self.queue.empty():
+                    try:
+                        self.queue.get_nowait()
+                    except Exception:
+                        break
+                self._current_chunk = None
+                self._current_offset = 0
+                self._queued_samples = 0
+                old_stream = self.stream
+                self.stream = None
+                self._active = False
+
+            if old_stream is not None:
+                try:
+                    old_stream.stop()
+                    old_stream.close()
+                except Exception:
+                    pass
+
+            try:
+                import sounddevice as sd
+                sd._terminate()
+                sd._initialize()
+            except Exception:
+                pass
+
+            self._open_stream()
+            if cur_dev:
+                self._device_name = cur_dev
+            if self._active and changed:
+                print(f"[Audio] Default output device switched -> '{cur_dev}'", flush=True)
 
     def _callback(self, outdata, frames, time_info, status):
         outdata.fill(0)
@@ -456,6 +778,7 @@ class WarmAudioPlayer:
                     outdata[written:written + take, 0] *= self.gain
                 written += take
                 offset += take
+                self._queued_samples = max(0, self._queued_samples - take)
                 if offset >= len(chunk):
                     self._current_chunk = None
                     self._current_offset = 0
@@ -463,6 +786,7 @@ class WarmAudioPlayer:
                     self._current_offset = offset
 
     def play(self, data, vol_scale=1.0):
+        self._ensure_current_output_device()
         data = np.asarray(data, dtype=np.float32)
         if data.ndim > 1:
             data = data.mean(axis=1)
@@ -470,6 +794,7 @@ class WarmAudioPlayer:
             if self.cancel is not None and self.cancel.is_set():
                 return
             self.gain = vol_scale
+            self._queued_samples += int(len(data))
             self.queue.put(data)
 
     def stop(self):
@@ -481,16 +806,25 @@ class WarmAudioPlayer:
                     break
             self._current_chunk = None
             self._current_offset = 0
+            self._queued_samples = 0
+
+    def queued_seconds(self) -> float:
+        with self._lock:
+            return float(self._queued_samples) / float(self.sample_rate)
 
     def is_playing(self):
         with self._lock:
             return not self.queue.empty() or (self._current_chunk is not None)
 
     def close(self):
-        if self.stream is not None:
+        with self._lock:
+            old_stream = self.stream
+            self.stream = None
+            self._active = False
+        if old_stream is not None:
             try:
-                self.stream.stop()
-                self.stream.close()
+                old_stream.stop()
+                old_stream.close()
             except Exception:
                 pass
 
@@ -596,6 +930,286 @@ def resolve_compute_device(requested_device=None) -> str:
     return device
 
 
+def _probe_cpu_bf16_faster() -> bool:
+    """
+    Runs a quick (~30 ms) RAM-streaming GEMM benchmark to decide whether bfloat16 is genuinely
+    faster than float32 on this CPU (true on modern AVX-512 BF16 / AMX / oneDNN CPUs where 2x
+    lower memory bandwidth wins; false on older CPUs that emulate bf16 in software).
+    """
+    if torch is None:
+        return False
+    override = (os.environ.get("LOTRO_CPU_BF16") or "auto").strip().lower()
+    if override in ("1", "true", "on", "yes"):
+        return True
+    if override in ("0", "false", "off", "no"):
+        return False
+    try:
+        with torch.inference_mode():
+            # 8 distinct (1024, 3072) weight slabs = ~96 MB FP32 vs ~48 MB BF16 (exceeds L3 cache,
+            # accurately reflecting multi-layer transformer memory-bandwidth behavior).
+            x_f = torch.randn(192, 1024, dtype=torch.float32)
+            ws_f = [torch.randn(1024, 3072, dtype=torch.float32) for _ in range(8)]
+            x_b = x_f.to(torch.bfloat16)
+            ws_b = [w.to(torch.bfloat16) for w in ws_f]
+            # Warmup
+            _ = x_f @ ws_f[0]
+            _ = x_b @ ws_b[0]
+            t0 = time.perf_counter()
+            for w in ws_f:
+                _ = x_f @ w
+            t_fp32 = time.perf_counter() - t0
+            t0 = time.perf_counter()
+            for w in ws_b:
+                _ = x_b @ w
+            t_bf16 = time.perf_counter() - t0
+            return t_bf16 < t_fp32 * 0.96
+    except Exception:
+        return False
+
+
+def _fuse_omnivoice_qwen3_layers(model) -> list | None:
+    """
+    Losslessly packs Q/K/V and Gate/Up linear weights inside OmniVoice's Qwen3 backbone on GPU,
+    cutting cuBLAS GEMM launches and freeing duplicate weight storage.
+    """
+    try:
+        import torch.nn as nn
+
+        llm = getattr(model, "llm", None)
+        layers = getattr(llm, "layers", None)
+        cfg = getattr(llm, "config", None)
+        if llm is None or not layers or cfg is None or not hasattr(llm, "rotary_emb"):
+            return None
+        num_heads = cfg.num_attention_heads
+        num_kv_heads = cfg.num_key_value_heads
+        head_dim = getattr(cfg, "head_dim", cfg.hidden_size // num_heads)
+        q_dim = num_heads * head_dim
+        kv_dim = num_kv_heads * head_dim
+        scale = head_dim ** -0.5
+
+        fused = []
+        for layer in layers:
+            attn = layer.self_attn
+            mlp = layer.mlp
+            qkv_w = torch.cat(
+                [attn.q_proj.weight.data, attn.k_proj.weight.data, attn.v_proj.weight.data], dim=0
+            ).contiguous()
+            qkv_b = None
+            if attn.q_proj.bias is not None:
+                qkv_b = torch.cat(
+                    [attn.q_proj.bias.data, attn.k_proj.bias.data, attn.v_proj.bias.data], dim=0
+                ).contiguous()
+            gu_w = torch.cat([mlp.gate_proj.weight.data, mlp.up_proj.weight.data], dim=0).contiguous()
+            inter_dim = mlp.gate_proj.weight.shape[0]
+            fused.append({
+                "in_norm": layer.input_layernorm,
+                "post_norm": layer.post_attention_layernorm,
+                "q_norm": getattr(attn, "q_norm", None),
+                "k_norm": getattr(attn, "k_norm", None),
+                "qkv_w": qkv_w,
+                "qkv_b": qkv_b,
+                "o_w": attn.o_proj.weight.data.contiguous(),
+                "o_b": attn.o_proj.bias.data.contiguous() if attn.o_proj.bias is not None else None,
+                "gu_w": gu_w,
+                "down_w": mlp.down_proj.weight.data.contiguous(),
+                "inter_dim": inter_dim,
+                "num_heads": num_heads,
+                "num_kv_heads": num_kv_heads,
+                "head_dim": head_dim,
+                "q_dim": q_dim,
+                "kv_dim": kv_dim,
+                "scale": scale,
+                "gqa_repeat": num_heads // num_kv_heads,
+            })
+            # Rebind original module params to views of the packed tensor so VRAM does not double
+            attn.q_proj.weight = nn.Parameter(qkv_w[:q_dim], requires_grad=False)
+            attn.k_proj.weight = nn.Parameter(qkv_w[q_dim : q_dim + kv_dim], requires_grad=False)
+            attn.v_proj.weight = nn.Parameter(qkv_w[q_dim + kv_dim :], requires_grad=False)
+            mlp.gate_proj.weight = nn.Parameter(gu_w[:inter_dim], requires_grad=False)
+            mlp.up_proj.weight = nn.Parameter(gu_w[inter_dim:], requires_grad=False)
+        return fused
+    except Exception:
+        return None
+
+
+def _install_fast_omnivoice_decoder(model, device_str: str) -> str:
+    """
+    Installs a 100% mathematically equivalent accelerated iterative decoder on a loaded OmniVoice model:
+      - Eliminates unconditional CFG padding (runs c_len + t_len tokens instead of 2 * c_len).
+      - Caches unchanging prefix embeddings (style + text + ref_audio) once before the N-step loop.
+      - Slices hidden states to ONLY the 2 * t_len target positions before audio_heads (~70% less head GEMM).
+      - On CUDA/ROCm: additionally fuses QKV & Gate/Up projections and runs split unmasked bidirectional SDPA
+        with precomputed RoPE (eliminating 48% cross-attention ops and 4D mask overhead).
+      - On CPU: preserves native nn.Linear modules for oneDNN prepacked weight cache speed.
+    """
+    try:
+        import torch.nn.functional as F
+        from omnivoice.models.omnivoice import _get_time_steps, _gumbel_sample
+    except Exception:
+        return "stock"
+
+    orig_fn = getattr(model, "_generate_iterative", None)
+    if orig_fn is None:
+        return "stock"
+    model._orig_generate_iterative = orig_fn
+
+    use_gpu_fused = str(device_str).startswith("cuda")
+    fused_layers = _fuse_omnivoice_qwen3_layers(model) if use_gpu_fused else None
+
+    def _apply_rotary(x, cos, sin):
+        half = x.shape[-1] // 2
+        return (x * cos) + (torch.cat((-x[..., half:], x[..., :half]), dim=-1) * sin)
+
+    def _fast_generate_iterative(task, gen_config):
+        if task.batch_size != 1:
+            return model._orig_generate_iterative(task, gen_config)
+
+        inp = model._prepare_inference_inputs(
+            task.texts[0],
+            task.target_lens[0],
+            task.ref_texts[0],
+            task.ref_audio_tokens[0],
+            task.langs[0],
+            task.instructs[0],
+            gen_config.denoise,
+        )
+        c_input_ids = inp["input_ids"]
+        c_audio_mask = inp["audio_mask"]
+        c_len = c_input_ids.size(2)
+        t_len = task.target_lens[0]
+        prefix_len = c_len - t_len
+        total_len = c_len + t_len
+        dev = model.device
+        C = model.config.num_audio_codebook
+        vocab_size = model.config.audio_vocab_size
+        offsets = model.codebook_layer_offsets.view(1, -1, 1)
+
+        prefix_embeds = model._prepare_embed_inputs(
+            c_input_ids[:, :, :prefix_len], c_audio_mask[:, :prefix_len]
+        )
+        packed_embeds = torch.empty(
+            (1, total_len, prefix_embeds.size(-1)), dtype=prefix_embeds.dtype, device=dev
+        )
+        packed_embeds[:, :prefix_len, :] = prefix_embeds
+
+        if fused_layers is not None:
+            pos_c = torch.arange(c_len, device=dev).unsqueeze(0)
+            cos_c, sin_c = model.llm.rotary_emb(packed_embeds[:, :c_len, :], pos_c)
+            cos_c = cos_c.unsqueeze(1)
+            sin_c = sin_c.unsqueeze(1)
+            cos_u = cos_c[:, :, :t_len, :]
+            sin_u = sin_c[:, :, :t_len, :]
+            final_norm = model.llm.norm
+            audio_heads_w = model.audio_heads.weight
+        else:
+            packed_mask = torch.zeros((1, 1, total_len, total_len), dtype=torch.bool, device=dev)
+            packed_mask[0, 0, :c_len, :c_len] = True
+            packed_mask[0, 0, c_len:, c_len:] = True
+            pos_ids = torch.cat([
+                torch.arange(c_len, device=dev),
+                torch.arange(t_len, device=dev),
+            ]).unsqueeze(0)
+
+        tokens = torch.full((1, C, t_len), model.config.audio_mask_id, dtype=torch.long, device=dev)
+        timesteps = _get_time_steps(
+            t_start=0.0, t_end=1.0, num_step=gen_config.num_step, t_shift=gen_config.t_shift
+        ).tolist()
+        total_mask = t_len * C
+        rem = total_mask
+        sched = []
+        for step in range(gen_config.num_step):
+            num = (
+                rem
+                if step == gen_config.num_step - 1
+                else min(math.ceil(total_mask * (timesteps[step + 1] - timesteps[step])), rem)
+            )
+            sched.append(int(num))
+            rem -= int(num)
+        layer_ids = torch.arange(C, device=dev).view(1, -1, 1)
+
+        for step in range(gen_config.num_step):
+            k = sched[step]
+            if k <= 0:
+                continue
+            tgt_embeds = model.audio_embeddings(tokens + offsets).sum(dim=1)
+            packed_embeds[:, prefix_len:c_len, :] = tgt_embeds
+            packed_embeds[:, c_len:, :] = tgt_embeds
+
+            if fused_layers is not None:
+                h = packed_embeds
+                for fl in fused_layers:
+                    residual = h
+                    xn = fl["in_norm"](h)
+                    qkv = F.linear(xn, fl["qkv_w"], fl["qkv_b"])
+                    q_dim, kv_dim = fl["q_dim"], fl["kv_dim"]
+                    nh, nkv, hd = fl["num_heads"], fl["num_kv_heads"], fl["head_dim"]
+                    q, kv_k, v = qkv.split((q_dim, kv_dim, kv_dim), dim=-1)
+                    q = q.view(1, total_len, nh, hd)
+                    kv_k = kv_k.view(1, total_len, nkv, hd)
+                    v = v.view(1, total_len, nkv, hd)
+                    if fl["q_norm"] is not None:
+                        q = fl["q_norm"](q)
+                    if fl["k_norm"] is not None:
+                        kv_k = fl["k_norm"](kv_k)
+                    q = q.transpose(1, 2)
+                    kv_k = kv_k.transpose(1, 2)
+                    v = v.transpose(1, 2)
+
+                    qc = _apply_rotary(q[:, :, :c_len, :], cos_c, sin_c)
+                    kc = _apply_rotary(kv_k[:, :, :c_len, :], cos_c, sin_c)
+                    vc = v[:, :, :c_len, :]
+                    qu = _apply_rotary(q[:, :, c_len:, :], cos_u, sin_u)
+                    ku = _apply_rotary(kv_k[:, :, c_len:, :], cos_u, sin_u)
+                    vu = v[:, :, c_len:, :]
+
+                    if fl["gqa_repeat"] > 1:
+                        ac = F.scaled_dot_product_attention(qc, kc, vc, is_causal=False, scale=fl["scale"], enable_gqa=True)
+                        au = F.scaled_dot_product_attention(qu, ku, vu, is_causal=False, scale=fl["scale"], enable_gqa=True)
+                    else:
+                        ac = F.scaled_dot_product_attention(qc, kc, vc, is_causal=False, scale=fl["scale"])
+                        au = F.scaled_dot_product_attention(qu, ku, vu, is_causal=False, scale=fl["scale"])
+
+                    attn_out = torch.cat((ac, au), dim=2).transpose(1, 2).reshape(1, total_len, q_dim)
+                    h = residual + F.linear(attn_out, fl["o_w"], fl["o_b"])
+
+                    residual = h
+                    mn = fl["post_norm"](h)
+                    gu = F.linear(mn, fl["gu_w"])
+                    gate, up = gu.split(fl["inter_dim"], dim=-1)
+                    h = residual + F.linear(F.silu(gate) * up, fl["down_w"])
+
+                target_hidden = final_norm(h[:, prefix_len:, :])
+                logits_flat = F.linear(target_hidden, audio_heads_w).to(torch.float32)
+            else:
+                hidden = model.llm(
+                    inputs_embeds=packed_embeds,
+                    attention_mask=packed_mask,
+                    position_ids=pos_ids,
+                    return_dict=True,
+                )[0]
+                target_hidden = hidden[:, prefix_len:, :]
+                logits_flat = model.audio_heads(target_hidden).to(torch.float32)
+
+            logits_all = logits_flat.view(1, 2 * t_len, C, vocab_size).permute(0, 2, 1, 3)
+            c_logits = logits_all[:, :, :t_len, :]
+            u_logits = logits_all[:, :, t_len:, :]
+
+            pred_tokens, scores = model._predict_tokens_with_scoring(c_logits, u_logits, gen_config)
+            scores = scores - (layer_ids * gen_config.layer_penalty_factor)
+            if gen_config.position_temperature > 0.0:
+                scores = _gumbel_sample(scores, gen_config.position_temperature)
+            scores.masked_fill_(tokens != model.config.audio_mask_id, -float("inf"))
+            _, topk_idx = torch.topk(scores.flatten(), k)
+            flat_tokens = tokens.flatten()
+            flat_tokens[topk_idx] = pred_tokens.flatten()[topk_idx]
+            tokens.copy_(flat_tokens.view_as(tokens))
+
+        return [tokens[0]]
+
+    model._generate_iterative = _fast_generate_iterative
+    return "fused-split-sdpa" if fused_layers is not None else "packed-cfg"
+
+
 class LotroSpeaker:
     def __init__(
         self,
@@ -622,6 +1236,7 @@ class LotroSpeaker:
         self.qwen_backend_choice = normalize_backend_choice(qwen_backend)
         self.qwen_model_size = normalize_model_size(qwen_model)
         self.qwen_backend = None
+        self.omnivoice_acpp = None
         self.model = None
         self.background_precache = bool(background_precache)
         self.emit_voice_meta = bool(emit_voice_meta)
@@ -659,7 +1274,7 @@ class LotroSpeaker:
         # Initialize persistent warm audio stream (0ms start delay)
         self._warm_player = WarmAudioPlayer(sample_rate=24000)
 
-        if self.tts_engine == "qwen3":
+        if getattr(self, "tts_engine", "omnivoice") == "qwen3":
             if create_qwen3_backend is None:
                 raise RuntimeError("qwen3_backend.py not found in scripts/.")
             print(
@@ -676,34 +1291,81 @@ class LotroSpeaker:
             )
             print(f"Qwen3-TTS backend loaded successfully: {self.qwen_backend.device_label}")
         else:
-            if torch is None:
-                raise RuntimeError("PyTorch is not installed. Run 'Setup AI Environment' for OmniVoice or switch to Qwen3-TTS.")
-            try:
-                from omnivoice import OmniVoice
-            except ImportError as exc:
-                raise RuntimeError("omnivoice is not installed. Run 'Setup AI Environment' for OmniVoice.") from exc
+            # Fast-path: on CUDA / Low-End GPU / Vulkan, use audio.cpp C++/GGML OmniVoice accelerator
+            # when audiocpp_server and local OmniVoice weights are present (3x-4.2x faster, 1.32-1.87 GB VRAM).
+            if OmniVoiceAudioCppBackend is not None and can_use_omnivoice_audiocpp(self.base_dir, self.device):
+                try:
+                    print(f"Initializing LOTRO-TTS OmniVoice (audio.cpp GPU) on [{self.device}] ({profile_desc})...")
+                    self.omnivoice_acpp = OmniVoiceAudioCppBackend(
+                        base_dir=self.base_dir,
+                        requested_device=self.device,
+                        low_vram=self.low_vram,
+                    )
+                    first_steps, cont_steps = self._get_diffusion_step_counts()
+                    print(
+                        f"OmniVoice audio.cpp GPU backend ready: {self.omnivoice_acpp.device_label} "
+                        f"| steps: {first_steps}/{cont_steps}"
+                    )
+                except Exception as acpp_err:
+                    print(f"[OmniVoice] audio.cpp GPU accelerator unavailable ({acpp_err}); falling back to PyTorch.")
+                    self.omnivoice_acpp = None
 
-            print(f"Initializing LOTRO-TTS OmniVoice Engine on [{self.device}] ({profile_desc})...")
+            if self.omnivoice_acpp is None:
+                if torch is None:
+                    raise RuntimeError("PyTorch is not installed. Run 'Setup AI Environment' for OmniVoice or switch to Qwen3-TTS.")
+                try:
+                    from omnivoice import OmniVoice
+                except ImportError as exc:
+                    raise RuntimeError("omnivoice is not installed. Run 'Setup AI Environment' for OmniVoice.") from exc
 
-            # On AMD ROCm, route convolutions through PyTorch's own kernels instead of MIOpen.
-            if self.device == "cuda" and getattr(torch.version, "hip", None):
-                torch.backends.cudnn.enabled = False
-                print("ROCm detected: MIOpen convolution backend disabled (avoids per-shape solver searches).")
+                print(f"Initializing LOTRO-TTS OmniVoice Engine on [{self.device}] ({profile_desc})...")
 
-            # Load OmniVoice model once (FP16 half-precision on CUDA for 2x faster Tensor Core inference)
-            model_dtype = torch.float16 if self.device == "cuda" else torch.float32
-            self.model = OmniVoice.from_pretrained("k2-fsa/OmniVoice", torch_dtype=model_dtype)
-            if self.device == "cuda" and self.low_vram and getattr(self.model, "audio_tokenizer", None) is not None:
-                audio_tok = self.model.audio_tokenizer
-                del self.model.audio_tokenizer
-                self.model = self.model.to(self.device)
-                self.model.audio_tokenizer = audio_tok
-            else:
-                self.model = self.model.to(self.device)
-            tok_note = " | audio_tokenizer: cpu" if (self.device == "cuda" and self.low_vram) else ""
-            first_steps, cont_steps = self._get_diffusion_step_counts()
-            step_note = f" | steps: {first_steps}/{cont_steps}" if (self.low_vram or self.device == "cpu") else ""
-            print(f"OmniVoice model loaded successfully (dtype: {model_dtype}{tok_note}{step_note})!")
+                if self.device == "cuda":
+                    # On AMD ROCm, route convolutions through PyTorch's own kernels instead of MIOpen.
+                    if getattr(torch.version, "hip", None):
+                        torch.backends.cudnn.enabled = False
+                        print("ROCm detected: MIOpen convolution backend disabled (avoids per-shape solver searches).")
+                    try:
+                        torch.backends.cuda.matmul.allow_tf32 = True
+                        torch.backends.cudnn.allow_tf32 = True
+                    except Exception:
+                        pass
+                    model_dtype = torch.float16
+                else:
+                    torch.set_flush_denormal(True)
+                    model_dtype = torch.bfloat16 if _probe_cpu_bf16_faster() else torch.float32
+
+                # Load OmniVoice model once
+                self.model = OmniVoice.from_pretrained("k2-fsa/OmniVoice", torch_dtype=model_dtype)
+
+                # Keep audio_tokenizer strictly FP32 (FP16 overflows to NaN).
+                # Peak VRAM with FP16 LLM + FP32 audio_tokenizer on GPU is only ~2.06 GB, so 4-6 GB Low-End GPUs
+                # get 20x faster GPU decoding (~15ms vs ~300ms CPU); only offload to CPU when VRAM < 3.8 GB.
+                offload_tok_cpu = False
+                if self.device == "cuda" and self.low_vram:
+                    try:
+                        total_vram = int(getattr(torch.cuda.get_device_properties(0), "total_memory", 0) or 0)
+                        offload_tok_cpu = 0 < total_vram < int(3.8 * (1024 ** 3))
+                    except Exception:
+                        offload_tok_cpu = False
+
+                if self.device == "cuda" and offload_tok_cpu and getattr(self.model, "audio_tokenizer", None) is not None:
+                    audio_tok = self.model.audio_tokenizer.float()
+                    del self.model.audio_tokenizer
+                    self.model = self.model.to(self.device)
+                    self.model.audio_tokenizer = audio_tok
+                else:
+                    self.model = self.model.to(self.device)
+                    if getattr(self.model, "audio_tokenizer", None) is not None and model_dtype != torch.float32:
+                        self.model.audio_tokenizer = self.model.audio_tokenizer.to(self.device, dtype=torch.float32)
+
+                accel_tag = _install_fast_omnivoice_decoder(self.model, self.device)
+                tok_note = " | audio_tokenizer: cpu" if offload_tok_cpu else ""
+                first_steps, cont_steps = self._get_diffusion_step_counts()
+                step_note = f" | steps: {first_steps}/{cont_steps}" if (self.low_vram or self.device == "cpu") else ""
+                print(
+                    f"OmniVoice model loaded successfully (dtype: {model_dtype} | decoder: {accel_tag}{tok_note}{step_note})!"
+                )
 
         # Cache of pre-encoded VoiceClonePrompt objects & reference audio durations
         self._prompt_cache = {}
@@ -711,6 +1373,7 @@ class LotroSpeaker:
 
         # Thread synchronization & playback control
         self._synthesis_lock = threading.Lock()
+        self._live_priority_event = threading.Event()
         self._active_stop_event = threading.Event()
         self._turn_lock = threading.Lock()
         self._speech_settings = None
@@ -720,6 +1383,7 @@ class LotroSpeaker:
         self.emit_duck_events = bool(emit_duck_events)
         self._duck_active = False
         self._duck_lock = threading.Lock()
+        self.subtitle_callback = None
 
         # Pronunciation dictionary (hot-reloaded from data/pronunciation*.json via mtime)
         self.pronunciation_path = self.base_dir / "data" / "pronunciation.json"
@@ -765,6 +1429,17 @@ class LotroSpeaker:
         self._custom_races_mtime = 0
         self._custom_races_cache = {}
 
+        # Clean up any outdated cache files left over from older WAV_CACHE_VERSION / SPEAKER_ENGINE_VERSION builds
+        try:
+            cleaned = cleanup_cache(self.base_dir, mode="outdated")
+            if cleaned["removed_files"] > 0:
+                print(
+                    f"[Cache] Cleaned {cleaned['removed_files']} outdated cache file(s) "
+                    f"({cleaned['removed_mb']:.1f} MB freed)."
+                )
+        except Exception:
+            pass
+
         # Warm up OmniVoice with a silent mini-generation to initialize CUDA kernels & VRAM allocations,
         # and pre-cache default narrator voice prompts so quest dialogues start with 0ms prompt latency.
         self._warmup_engine()
@@ -809,12 +1484,17 @@ class LotroSpeaker:
         return conn
 
     def close(self):
-        """Closes warm audio player, Qwen3 backend (if active), and cached SQLite connection."""
+        """Closes warm audio player, Qwen3 / OmniVoice audio.cpp backend (if active), and cached SQLite connection."""
         if hasattr(self, "_warm_player") and self._warm_player:
             self._warm_player.close()
         if getattr(self, "qwen_backend", None) is not None:
             try:
                 self.qwen_backend.close()
+            except Exception:
+                pass
+        if getattr(self, "omnivoice_acpp", None) is not None:
+            try:
+                self.omnivoice_acpp.close()
             except Exception:
                 pass
         conn = getattr(self._db_local, "conn", None)
@@ -831,7 +1511,7 @@ class LotroSpeaker:
             narrator_defaults = [("de", "man_male_1"), ("en", "man_male_1"), ("fr", "man_male_15")]
             active_libs = set(self._get_target_voice_libraries())
 
-            if self.tts_engine == "qwen3" and self.qwen_backend is not None:
+            if getattr(self, "tts_engine", "omnivoice") == "qwen3" and getattr(self, "qwen_backend", None) is not None:
                 print(f"Pre-warming Qwen3-TTS engine ({self.qwen_backend.device_label})...")
                 warmed = False
                 for l, narr_id in narrator_defaults:
@@ -849,6 +1529,26 @@ class LotroSpeaker:
                     self.qwen_backend.clear_vram_cache()
                 if self.background_precache and getattr(self.qwen_backend, "backend_name", "") != "audiocpp":
                     threading.Thread(target=self._background_precache_worker, daemon=True).start()
+                return
+
+            if getattr(self, "omnivoice_acpp", None) is not None:
+                print(f"Pre-warming OmniVoice GPU engine ({self.omnivoice_acpp.device_label})...")
+                warmed = False
+                for l, narr_id in narrator_defaults:
+                    if l in active_libs and l in self.indices and narr_id in self.by_voice_id.get(l, {}):
+                        cand = self.by_voice_id[l][narr_id]
+                        p_path = self.voices_dir / cand["audio_file"]
+                        if p_path.exists():
+                            ref_l = "fr" if (l == "fr" and cand.get("is_native_french", True)) else ("en" if l != "de" else "de")
+                            handle, _ = self._get_voice_prompt_and_duration(narr_id, ref_l, p_path, cand["text"])
+                            if not warmed:
+                                _ = self.omnivoice_acpp.synthesize(
+                                    "Hallo." if l == "de" else "Hello.", handle, lang=l, speed=1.0, num_step=16
+                                )
+                                warmed = True
+                if not warmed:
+                    _ = self.omnivoice_acpp.synthesize("Greetings.", None, lang="en", speed=1.0, num_step=16)
+                print("OmniVoice GPU engine pre-warmed and narrator voices ready for instant playback!")
                 return
 
             print(f"Pre-warming OmniVoice engine kernels on [{self.device}]...")
@@ -1172,10 +1872,18 @@ class LotroSpeaker:
         Builds and caches (RAM + persistent disk cache) the voice clone prompt for either
         Qwen3-TTS (audio.cpp / PyTorch) or OmniVoice.
         """
-        if self.tts_engine == "qwen3" and self.qwen_backend is not None:
+        if getattr(self, "tts_engine", "omnivoice") == "qwen3" and getattr(self, "qwen_backend", None) is not None:
             cache_key = ("qwen3", ref_lang, voice_id, str(ref_audio_path), ref_text)
             if cache_key not in self._prompt_cache:
                 handle, dur = self.qwen_backend.prepare_voice(voice_id, ref_lang, Path(ref_audio_path), ref_text)
+                self._prompt_cache[cache_key] = handle
+                self._ref_duration_cache[cache_key] = float(dur)
+            return self._prompt_cache[cache_key], self._ref_duration_cache[cache_key]
+
+        if getattr(self, "omnivoice_acpp", None) is not None:
+            cache_key = ("omnivoice_acpp", ref_lang, voice_id, str(ref_audio_path), ref_text)
+            if cache_key not in self._prompt_cache:
+                handle, dur = self.omnivoice_acpp.prepare_voice(voice_id, ref_lang, Path(ref_audio_path), ref_text)
                 self._prompt_cache[cache_key] = handle
                 self._ref_duration_cache[cache_key] = float(dur)
             return self._prompt_cache[cache_key], self._ref_duration_cache[cache_key]
@@ -1187,9 +1895,9 @@ class LotroSpeaker:
             self._ref_duration_cache[cache_key] = float(info.duration)
 
             prompt_dir = self.base_dir / "cache" / "prompts"
-            ref_mtime = int(ref_audio_path.stat().st_mtime) if ref_audio_path.exists() else 0
+            ref_sig = _ref_file_fingerprint(ref_audio_path)
             text_sig = hashlib.md5((ref_text or "").encode("utf-8")).hexdigest()[:8]
-            prompt_file = prompt_dir / f"{SPEAKER_ENGINE_VERSION}_{ref_lang}_{voice_id}_{ref_mtime}_{text_sig}.pt"
+            prompt_file = prompt_dir / f"{SPEAKER_ENGINE_VERSION}_{ref_lang}_{voice_id}_{ref_sig}_{text_sig}.pt"
 
             prompt = None
             if prompt_file.exists():
@@ -1501,30 +2209,34 @@ class LotroSpeaker:
         return ok, score, clipped_end
 
     @staticmethod
+    def _high_shelf_sos(sample_rate: int = 24000, freq: float = 2400.0, gain_db: float = 2.5) -> np.ndarray:
+        k = np.tan(np.pi * float(freq) / float(sample_rate))
+        h = 10.0 ** (float(gain_db) / 20.0)
+        m = np.sqrt(h)
+        q = 0.70710678
+        a = np.array([1.0 + k / q + k * k, 2.0 * (k * k - 1.0), 1.0 - k / q + k * k])
+        b = np.array([h + k * m / q + k * k, 2.0 * (k * k - h), h - k * m / q + k * k])
+        return (np.concatenate((b, a)) / a[0]).reshape(1, 6)
+
+    @staticmethod
     def _apply_high_shelf(wav: np.ndarray, sample_rate: int = 24000, freq: float = 2400.0, gain_db: float = 2.5) -> np.ndarray:
         """Applies a gentle presence/treble high-shelf to offset Qwen3-TTS 12Hz codec roll-off."""
         if wav.size < 32 or abs(gain_db) < 0.05:
             return wav
         try:
             from scipy.signal import sosfilt
-            k = np.tan(np.pi * float(freq) / float(sample_rate))
-            h = 10.0 ** (float(gain_db) / 20.0)
-            m = np.sqrt(h)
-            q = 0.70710678
-            a = np.array([1.0 + k / q + k * k, 2.0 * (k * k - 1.0), 1.0 - k / q + k * k])
-            b = np.array([h + k * m / q + k * k, 2.0 * (k * k - h), h - k * m / q + k * k])
-            sos = (np.concatenate((b, a)) / a[0]).reshape(1, 6)
+            sos = LotroSpeaker._high_shelf_sos(sample_rate=sample_rate, freq=freq, gain_db=gain_db)
             return sosfilt(sos, wav).astype(np.float32)
         except Exception:
             return wav
 
     def _clean_generated_chunk(self, audio_tensor, sample_rate=24000, pretrimmed=False,
-                               pause_s: float = 0.26, voice=None):
-        """Level only the selected take, then fade and add the configured pause."""
+                               pause_s: float = 0.26, voice=None, append_pause: bool = True):
+        """Level only the selected take, then fade and optionally append the configured pause."""
         wav = np.asarray(audio_tensor, dtype=np.float32) if pretrimmed else self._trim_raw_chunk(audio_tensor, sample_rate)
         if wav.size == 0:
             return wav
-        if self.tts_engine == "qwen3":
+        if getattr(self, "tts_engine", "omnivoice") == "qwen3":
             wav = self._apply_high_shelf(wav, sample_rate=sample_rate, freq=2400.0, gain_db=2.5)
         wav = level_speech(wav, sample_rate, getattr(self, "_dialogue_levels", None), voice)
 
@@ -1534,23 +2246,44 @@ class LotroSpeaker:
             wav[:fade_len] *= np.linspace(0.0, 1.0, fade_len, dtype=np.float32)
             wav[-fade_len:] *= np.linspace(1.0, 0.0, fade_len, dtype=np.float32)
 
+        if not append_pause or pause_s <= 0.0:
+            return wav
         pad = np.zeros(max(0, int(pause_s * sample_rate)), dtype=np.float32)
         return np.concatenate([wav, pad])
 
+    def _chunk_pause_sec(self, text_chunk: str, is_paragraph_end: bool = False) -> float:
+        """Returns deterministic trailing silence duration in seconds for a synthesized chunk."""
+        if is_paragraph_end:
+            return self._speech_settings[1] if self._speech_settings else self._get_paragraph_pause_sec()
+        stripped_end = (text_chunk or "").strip().rstrip("\"'»”’)")
+        if stripped_end.endswith((".", "!", "?", "…")):
+            return 0.24 if self.tts_engine == "qwen3" else 0.26
+        return 0.04
+
     def _get_diffusion_step_counts(self) -> tuple[int, int]:
         """Returns (first_or_short_steps, continuation_steps) tuned to the compute profile."""
-        if getattr(self, "low_vram", False) or getattr(self, "device", "cpu") == "cpu":
+        if getattr(self, "omnivoice_acpp", None) is not None:
+            # audio.cpp GPU is 3x-4x faster than PyTorch: use full studio-grade steps (28/32 CUDA,
+            # 24/28 Low-End GPU/Vulkan) to prevent 16/20-step unmasking stutters while staying ~2x faster.
+            if getattr(self, "low_vram", False) or getattr(self, "device", "cpu") == "vulkan":
+                return 24, 28
+            return 28, 32
+        if getattr(self, "device", "cpu") == "cpu":
             return 16, 18
-        return 20, 26
+        if getattr(self, "low_vram", False):
+            return 18, 22
+        return 24, 28
 
     def _synthesize_chunk(self, text_chunk, voice_id, ref_lang, ref_audio, ref_text, lang, category,
-                          num_step=20, is_paragraph_end: bool = False, *, continuation=False):
+                          num_step=20, is_paragraph_end: bool = False, *, continuation=False,
+                          cancel_event=None, append_pause: bool = True):
         """
         Synthesizes a single sentence/chunk using either Qwen3-TTS (audio.cpp / PyTorch)
         with per-dialogue ICL prompt chaining, or OmniVoice natural speed prediction,
         guarded by a sub-ms CPU acoustic envelope & vowel-drone check with 1 fast fallback retry.
         """
-        if self.tts_engine == "qwen3" and self.qwen_backend is not None:
+        stop_ev = cancel_event if cancel_event is not None else self._active_stop_event
+        if getattr(self, "tts_engine", "omnivoice") == "qwen3" and getattr(self, "qwen_backend", None) is not None:
             prompt, _ = self._get_voice_prompt_and_duration(voice_id, ref_lang, ref_audio, ref_text)
             speed = self._speech_settings[0] if self._speech_settings else self._get_speed_factor()
             eff_speed = max(0.55, min(1.85, float(speed)))
@@ -1570,7 +2303,7 @@ class LotroSpeaker:
             best_trimmed = None
             best_score = -1e9
             for attempt, cur_seed in enumerate((base_seed, base_seed + 137)):
-                if attempt > 0 and self._active_stop_event.is_set():
+                if attempt > 0 and stop_ev.is_set():
                     break
                 raw_wav = self.qwen_backend.synthesize(
                     text=text_chunk,
@@ -1621,13 +2354,9 @@ class LotroSpeaker:
                     and not re.search(r"\.\.\.|…|[—–]", text_chunk)):
                 best_trimmed = self._shorten_internal_pauses(best_trimmed)
 
-            if is_paragraph_end:
-                pause_s = self._speech_settings[1] if self._speech_settings else self._get_paragraph_pause_sec()
-            else:
-                stripped_end = (text_chunk or "").strip().rstrip("\"'»”’)")
-                pause_s = 0.24 if stripped_end.endswith((".", "!", "?", "…")) else 0.04
+            pause_s = self._chunk_pause_sec(text_chunk, is_paragraph_end=is_paragraph_end)
             return self._clean_generated_chunk(best_trimmed, sample_rate=24000, pretrimmed=True, pause_s=pause_s,
-                                               voice=(ref_lang, voice_id))
+                                               voice=(ref_lang, voice_id), append_pause=append_pause)
 
         prompt, ref_dur = self._get_voice_prompt_and_duration(voice_id, ref_lang, ref_audio, ref_text)
         base_speed = self._pacing_speed(text_chunk, prompt, ref_text, ref_dur, category)
@@ -1638,24 +2367,20 @@ class LotroSpeaker:
         best_trimmed = None
         best_score = -1e9
         attempt_speed = eff_speed
-        with torch.inference_mode():
+        if getattr(self, "omnivoice_acpp", None) is not None:
             for attempt, cur_steps in enumerate((num_step, num_step + 4)):
-                if attempt > 0 and self._active_stop_event.is_set():
+                if attempt > 0 and stop_ev.is_set():
                     break
-                res = self.model.generate(
+                raw_wav = self.omnivoice_acpp.synthesize(
                     text=text_chunk,
-                    voice_clone_prompt=prompt,
-                    language=lang,
-                    duration=None,
+                    voice_handle=prompt,
+                    lang=lang,
                     speed=attempt_speed,
                     num_step=cur_steps,
                     t_shift=0.10,
                     guidance_scale=guidance,
-                    fade_duration=0.0,
-                    pad_duration=0.0,
-                    postprocess_output=False,
                 )
-                trimmed = self._trim_raw_chunk(res[0], sample_rate=24000)
+                trimmed = self._trim_raw_chunk(raw_wav, sample_rate=24000)
                 ok, sc, clipped_end = self._evaluate_chunk_envelope(
                     trimmed, text_chunk, sample_rate=24000, continuation=continuation
                 )
@@ -1668,6 +2393,37 @@ class LotroSpeaker:
                     best_trimmed = trimmed
                 if ok:
                     break
+        else:
+            with torch.inference_mode():
+                for attempt, cur_steps in enumerate((num_step, num_step + 4)):
+                    if attempt > 0 and stop_ev.is_set():
+                        break
+                    res = self.model.generate(
+                        text=text_chunk,
+                        voice_clone_prompt=prompt,
+                        language=lang,
+                        duration=None,
+                        speed=attempt_speed,
+                        num_step=cur_steps,
+                        t_shift=0.10,
+                        guidance_scale=guidance,
+                        fade_duration=0.0,
+                        pad_duration=0.0,
+                        postprocess_output=False,
+                    )
+                    trimmed = self._trim_raw_chunk(res[0], sample_rate=24000)
+                    ok, sc, clipped_end = self._evaluate_chunk_envelope(
+                        trimmed, text_chunk, sample_rate=24000, continuation=continuation
+                    )
+                    if clipped_end:
+                        attempt_speed = max(0.60, eff_speed * 0.92)
+                    else:
+                        attempt_speed = min(1.85, eff_speed * 1.04)
+                    if ok or sc > best_score:
+                        best_score = sc
+                        best_trimmed = trimmed
+                    if ok:
+                        break
 
         # Only after retry scoring, before the user-configured paragraph pause.
         if (len(text_chunk) >= 24 and category not in ("ent", "dead")
@@ -1675,15 +2431,9 @@ class LotroSpeaker:
             best_trimmed = self._shorten_internal_pauses(best_trimmed)
             best_trimmed = self._shorten_held_tones(best_trimmed)
 
-        # Deterministic inter-chunk pause: configurable paragraph pause after paragraph breaks,
-        # 260ms after complete sentences, 40ms after mid-sentence clause splits
-        if is_paragraph_end:
-            pause_s = self._speech_settings[1] if self._speech_settings else self._get_paragraph_pause_sec()
-        else:
-            stripped_end = (text_chunk or "").strip().rstrip("\"'»”’)")
-            pause_s = 0.26 if stripped_end.endswith((".", "!", "?", "…")) else 0.04
+        pause_s = self._chunk_pause_sec(text_chunk, is_paragraph_end=is_paragraph_end)
         return self._clean_generated_chunk(best_trimmed, sample_rate=24000, pretrimmed=True, pause_s=pause_s,
-                                           voice=(ref_lang, voice_id))
+                                           voice=(ref_lang, voice_id), append_pause=append_pause)
 
     def _split_dialogue_chunks(self, text: str, lang: str = "de", max_chars: int = 220) -> list[str]:
         """Returns sentence/clause chunks without paragraph-break flags (backwards-compatible wrapper)."""
@@ -1817,6 +2567,371 @@ class LotroSpeaker:
             self._duck_active = state
         print(f"[AUDIO_DUCK:{1 if state else 0}]", flush=True)
 
+    def _emit_subtitle(self, event_type: str, payload=None):
+        """Safely notifies optional subtitle UI callback ('stream_sentence', 'schedule', 'text', or 'clear')."""
+        cb = getattr(self, "subtitle_callback", None)
+        if callable(cb):
+            try:
+                cb(event_type, payload)
+            except Exception:
+                pass
+
+    def _get_cache_prefix(self) -> str:
+        """Returns canonical engine cache prefix shared by live playback and zone pre-generation."""
+        if getattr(self, "tts_engine", "omnivoice") == "qwen3":
+            if self.qwen_backend is not None:
+                bname = self.qwen_backend.backend_name
+                msize = self.qwen_backend.model_size
+            else:
+                bname = getattr(self, "qwen_backend_choice", "audiocpp")
+                if bname == "auto":
+                    bname = "audiocpp"
+                msize = getattr(self, "qwen_model_size", "0.6b")
+            return f"{QWEN_WAV_CACHE_VERSION}_{bname}_{msize}"
+        return WAV_CACHE_VERSION
+
+    @staticmethod
+    def _strip_single_outer_quotes(s: str) -> str:
+        """Strips a single spanning outer quotation pair while preserving internal quotes."""
+        s = (s or "").strip()
+        if (
+            len(s) > 2
+            and s[0] in _QUOTE_PAIRS
+            and _is_valid_closer(s, len(s) - 1, s[0])
+            and not any(_is_valid_closer(s, i, s[0]) for i in range(1, len(s) - 1))
+        ):
+            return s[1:-1].strip()
+        return s
+
+    def _normalize_chunk_for_tts(self, display_chunk: str, lang: str) -> str:
+        """Applies pronunciation overrides & cadence normalization to a single display chunk."""
+        t = self.apply_pronunciation(display_chunk, lang=lang).strip() or display_chunk
+        return _normalize_dialogue_for_tts(t, lang=lang) or t
+
+    def prepare_dialogue_plan(
+        self,
+        raw_text: str,
+        npc_name_or_category="narrator",
+        lang: str = "de",
+        narrator_mode: bool | None = None,
+        narrator_voice: str | None = None,
+        output_path: str | Path | None = None,
+        refresh_config: bool = True,
+    ) -> dict | None:
+        """
+        Builds a deterministic voice, cache-key, and display/TTS chunk plan for a dialogue.
+        Shared identically by live speak(), offline pregenerate_zone.py, and idle background pre-gen.
+        """
+        raw_text = (raw_text or "").strip()
+        if not raw_text:
+            return None
+
+        display_text = _strip_lotro_markup(raw_text) or raw_text
+        full_tts_text = self._normalize_chunk_for_tts(display_text, lang=lang)
+
+        use_narrator_mode = self.narrator_mode if narrator_mode is None else bool(narrator_mode)
+        active_narrator_voice = (narrator_voice or self.narrator_voice or "man_male_1").strip()
+
+        preferred_voice_id = None
+        npc_details = None
+        known_categories = {
+            "elf_female", "elf_male", "man_female", "man_male",
+            "hobbit_female", "hobbit_male", "dwarf_female", "dwarf_male",
+            "orc", "troll", "ent", "dead", "narrator",
+        }
+        if use_narrator_mode:
+            preferred_voice_id = active_narrator_voice
+            if npc_name_or_category in known_categories:
+                npc_name = npc_name_or_category
+            else:
+                npc_details = self._resolve_npc_details(npc_name_or_category)
+                npc_name = npc_details["name"]
+            ref_l = lang if lang in self.indices and self.indices[lang] else "en"
+            v_info = self.by_voice_id.get(ref_l, {}).get(preferred_voice_id)
+            category = v_info.get("category", "narrator") if v_info else "narrator"
+        elif npc_name_or_category in known_categories:
+            category = npc_name_or_category
+            npc_name = category
+        else:
+            npc_details = self._resolve_npc_details(npc_name_or_category)
+            npc_name = npc_details["name"]
+            category = npc_details["category"]
+            preferred_voice_id = npc_details["voice_id"]
+
+        voice_id, ref_audio, ref_text, ref_lang = self.select_voice_template(
+            category, lang=lang, seed_key=npc_name, preferred_voice_id=preferred_voice_id
+        )
+
+        # Mixed narration: detect on clean display_text so display & TTS chunks always stay 1:1 aligned
+        mix_plan = None
+        if (
+            getattr(self, "mixed_narration", True)
+            and not use_narrator_mode
+            and category != "narrator"
+        ):
+            segments = _split_narration_segments(display_text)
+            if segments:
+                try:
+                    ref_l = lang if lang in self.indices and self.indices[lang] else "en"
+                    nv_info = self.by_voice_id.get(ref_l, {}).get(active_narrator_voice)
+                    narr_category = nv_info.get("category", "narrator") if nv_info else "narrator"
+                    n_voice = self.select_voice_template(
+                        narr_category, lang=lang, seed_key="narrator", preferred_voice_id=active_narrator_voice
+                    )
+                    if n_voice[0] != voice_id:
+                        mix_plan = (segments, n_voice, narr_category)
+                except Exception as e:
+                    print(f"  Notice: Narrator voice for mixed narration unavailable ({e}); using NPC voice only.")
+
+        if mix_plan:
+            n_ref_audio = mix_plan[1][1]
+            n_sig = _ref_file_fingerprint(n_ref_audio)
+            mix_tag = f"_mix2_{mix_plan[1][0]}_{n_ref_audio.name}_{n_sig}"
+        else:
+            mix_tag = ""
+
+        if refresh_config:
+            self._get_volume_scale()
+        speed_tag = f"_spd{self.speed}" if self.speed != 100 else ""
+        para_tag = f"_pp{self.paragraph_pause_ms}" if self.paragraph_pause_ms != 550 else ""
+
+        ref_sig = _ref_file_fingerprint(ref_audio)
+        ref_text_hash = hashlib.md5((ref_text or "").encode("utf-8")).hexdigest()[:8]
+        cache_prefix = self._get_cache_prefix()
+        text_hash = hashlib.md5(
+            f"{cache_prefix}_{voice_id}_{ref_audio.name}_{ref_sig}_{ref_text_hash}_{lang}{speed_tag}{para_tag}{mix_tag}_{full_tts_text}".encode("utf-8")
+        ).hexdigest()
+
+        cache_dir = self.base_dir / "cache" / "audio"
+        sub_dir = self.base_dir / "cache" / "subtitles"
+        stem = f"{cache_prefix}_{text_hash}"
+        cached_ogg = cache_dir / f"{stem}.ogg"
+        cached_wav = cache_dir / f"{stem}.wav"
+        legacy_ogg = cache_dir / f"{text_hash}.ogg"
+        legacy_wav = cache_dir / f"{text_hash}.wav"
+        sub_file = sub_dir / f"{stem}.json"
+        legacy_sub_file = sub_dir / f"{text_hash}.json"
+
+        if output_path:
+            target_audio = Path(output_path)
+            hit_file = None
+        else:
+            target_audio = cached_ogg if OPUS_CACHE_SUPPORTED else cached_wav
+            hit_file = None
+            if cached_ogg.exists() and cached_ogg.stat().st_size > 64:
+                hit_file = cached_ogg
+            elif cached_wav.exists() and cached_wav.stat().st_size > 44:
+                hit_file = cached_wav
+            elif legacy_ogg.exists() and legacy_ogg.stat().st_size > 64:
+                hit_file = legacy_ogg
+                if not sub_file.exists() and legacy_sub_file.exists():
+                    sub_file = legacy_sub_file
+            elif legacy_wav.exists() and legacy_wav.stat().st_size > 44:
+                hit_file = legacy_wav
+                if not sub_file.exists() and legacy_sub_file.exists():
+                    sub_file = legacy_sub_file
+
+        # Build aligned display + TTS chunk list
+        npc_tuple = (voice_id, ref_lang, ref_audio, ref_text, category)
+        tts_sentences: list[str] = []
+        display_sentences: list[str] = []
+        chunk_voices: list[tuple] | None = None
+        para_ends: list[bool] = []
+        narr_flags: list[bool] = []
+
+        if mix_plan:
+            segments, n_voice, narr_category = mix_plan
+            n_voice_id, n_ref_audio, n_ref_text, n_ref_lang = n_voice
+            narr_tuple = (n_voice_id, n_ref_lang, n_ref_audio, n_ref_text, narr_category)
+            chunk_voices = []
+            for seg_text, is_narr in segments:
+                parts = self._split_dialogue_chunks_with_breaks(seg_text, lang=lang)
+                for idx, (disp_sent, is_para_end) in enumerate(parts):
+                    is_para_end |= idx == len(parts) - 1 and seg_text.endswith("\n\n")
+                    display_sentences.append(disp_sent)
+                    tts_sentences.append(self._normalize_chunk_for_tts(disp_sent, lang=lang))
+                    chunk_voices.append(narr_tuple if is_narr else npc_tuple)
+                    para_ends.append(is_para_end)
+                    narr_flags.append(bool(is_narr))
+        else:
+            split_src = self._strip_single_outer_quotes(display_text) or display_text
+            parts = self._split_dialogue_chunks_with_breaks(split_src, lang=lang)
+            for disp_sent, is_para_end in parts:
+                display_sentences.append(disp_sent)
+                tts_sentences.append(self._normalize_chunk_for_tts(disp_sent, lang=lang))
+                para_ends.append(is_para_end)
+                narr_flags.append(False)
+
+        if not tts_sentences:
+            display_sentences = [self._strip_single_outer_quotes(display_text) or display_text]
+            tts_sentences = [full_tts_text]
+            para_ends = [False]
+            narr_flags = [False]
+            chunk_voices = None
+
+        return {
+            "display_text": display_text,
+            "full_tts_text": full_tts_text,
+            "use_narrator_mode": use_narrator_mode,
+            "npc_details": npc_details,
+            "npc_name": npc_name,
+            "category": category,
+            "voice_id": voice_id,
+            "ref_audio": ref_audio,
+            "ref_text": ref_text,
+            "ref_lang": ref_lang,
+            "mix_plan": mix_plan,
+            "cache_prefix": cache_prefix,
+            "text_hash": text_hash,
+            "cache_dir": cache_dir,
+            "target_audio": target_audio,
+            "hit_file": hit_file,
+            "sub_file": sub_file,
+            "tts_sentences": tts_sentences,
+            "display_sentences": display_sentences,
+            "chunk_voices": chunk_voices,
+            "para_ends": para_ends,
+            "narr_flags": narr_flags,
+        }
+
+    def _cleanup_chain_anchors(self, anchors):
+        if isinstance(anchors, dict):
+            for anc in anchors.values():
+                try:
+                    p = anc.get("voice_ref")
+                    if p:
+                        Path(p).unlink(missing_ok=True)
+                except Exception:
+                    pass
+
+    def synthesize_to_cache(
+        self,
+        raw_text: str,
+        npc_name_or_category="narrator",
+        lang: str = "de",
+        cancel_event: threading.Event | None = None,
+        narrator_mode: bool | None = None,
+        narrator_voice: str | None = None,
+    ) -> tuple[str, Path | None]:
+        """
+        Pre-synthesizes a dialogue directly into cache/audio/<hash>.ogg (or .wav) and
+        cache/subtitles/<hash>.json without touching audio playback or subtitle callbacks.
+        Acquires _synthesis_lock per chunk so live user triggers preempt immediately.
+        Returns (status, path) where status is 'cached', 'generated', 'canceled', or 'empty'.
+        """
+        plan = self.prepare_dialogue_plan(
+            raw_text,
+            npc_name_or_category=npc_name_or_category,
+            lang=lang,
+            narrator_mode=narrator_mode,
+            narrator_voice=narrator_voice,
+            refresh_config=True,
+        )
+        if not plan:
+            return "empty", None
+        if plan["hit_file"] is not None:
+            return "cached", plan["hit_file"]
+
+        stop_ev = cancel_event or threading.Event()
+        sentences = plan["tts_sentences"]
+        disp_sentences = plan["display_sentences"]
+        chunk_voices = plan["chunk_voices"]
+        para_ends = plan["para_ends"]
+        narr_flags = plan["narr_flags"]
+        first_steps, cont_steps = self._get_diffusion_step_counts()
+        single_fast = (not chunk_voices) and len(sentences) <= 1 and len(plan["full_tts_text"]) < 140
+
+        local_levels: dict = {}
+        # Skip throwaway per-dialogue chain WAVs during pre-generation: avoids ~950ms CPU voice re-encode
+        # per quest and prevents evicting reusable NPC voices from audio.cpp's voice_prompt_cache.
+        local_anchors: dict | None = None
+        local_settings = (self._get_speed_factor(), self.paragraph_pause_ms / 1000.0)
+        audio_parts: list[np.ndarray] = []
+        timings: list[dict] = []
+        t_offset = 0.0
+
+        try:
+            for i, sent in enumerate(sentences):
+                if stop_ev.is_set() or self._live_priority_event.is_set():
+                    return "canceled", None
+
+                step_count = first_steps if (i == 0 or single_fast) else cont_steps
+                if chunk_voices:
+                    c_voice_id, c_ref_lang, c_ref_audio, c_ref_text, c_category = chunk_voices[i]
+                else:
+                    c_voice_id = plan["voice_id"]
+                    c_ref_lang = plan["ref_lang"]
+                    c_ref_audio = plan["ref_audio"]
+                    c_ref_text = plan["ref_text"]
+                    c_category = plan["category"]
+                is_para_end = bool(para_ends[i]) if i < len(para_ends) else False
+
+                with self._synthesis_lock:
+                    if stop_ev.is_set() or self._live_priority_event.is_set():
+                        return "canceled", None
+                    prev_levels = getattr(self, "_dialogue_levels", None)
+                    prev_anchors = getattr(self, "_dialogue_chain_anchors", None)
+                    prev_settings = getattr(self, "_speech_settings", None)
+                    self._dialogue_levels = local_levels
+                    self._dialogue_chain_anchors = local_anchors
+                    self._speech_settings = local_settings
+                    try:
+                        pause_s = self._chunk_pause_sec(sent, is_paragraph_end=is_para_end)
+                        chunk = self._synthesize_chunk(
+                            sent, c_voice_id, c_ref_lang, c_ref_audio, c_ref_text, lang, c_category,
+                            num_step=step_count, is_paragraph_end=is_para_end, continuation=(i > 0 and not single_fast),
+                            cancel_event=stop_ev,
+                        )
+                    finally:
+                        self._dialogue_levels = prev_levels
+                        self._dialogue_chain_anchors = prev_anchors
+                        self._speech_settings = prev_settings
+
+                if stop_ev.is_set() or self._live_priority_event.is_set() or chunk is None:
+                    return "canceled", None
+
+                lead_pad_s = 0.0
+                if (
+                    chunk_voices
+                    and i > 0
+                    and not (para_ends and para_ends[i - 1])
+                    and chunk_voices[i][0] != chunk_voices[i - 1][0]
+                ):
+                    lead_pad_s = 0.22
+                    chunk = np.concatenate([np.zeros(int(lead_pad_s * 24000), dtype=np.asarray(chunk).dtype), chunk])
+
+                total_chunk_s = len(chunk) / 24000.0
+                speech_dur_s = max(0.15, total_chunk_s - lead_pad_s - pause_s)
+                timings.append({
+                    "t": round(t_offset + lead_pad_s, 3),
+                    "d": round(speech_dur_s, 3),
+                    "text": disp_sentences[i],
+                    "narr": bool(narr_flags[i]) if i < len(narr_flags) else False,
+                })
+                t_offset += total_chunk_s
+                audio_parts.append(chunk)
+
+            if stop_ev.is_set() or self._live_priority_event.is_set() or len(audio_parts) != len(sentences):
+                return "canceled", None
+
+            full_audio = np.concatenate(audio_parts) if len(audio_parts) > 1 else audio_parts[0]
+            _write_audio_cache(plan["target_audio"], full_audio, 24000)
+            _write_subtitle_timings(plan["sub_file"], timings)
+            return "generated", plan["target_audio"]
+        finally:
+            self._cleanup_chain_anchors(local_anchors)
+            if self.low_vram:
+                if getattr(self, "tts_engine", "omnivoice") == "qwen3" and getattr(self, "qwen_backend", None) is not None:
+                    try:
+                        self.qwen_backend.clear_vram_cache()
+                    except Exception:
+                        pass
+                elif self.device == "cuda" and torch is not None:
+                    try:
+                        torch.cuda.empty_cache()
+                    except Exception:
+                        pass
+
     @staticmethod
     def _extract_dict_entries(section) -> dict[str, str]:
         if not isinstance(section, dict):
@@ -1925,6 +3040,7 @@ class LotroSpeaker:
             pass
 
         self._set_audio_duck(False)
+        self._emit_subtitle("clear", None)
 
     def is_speaking(self) -> bool:
         """Returns True if speech synthesis or playback is currently in progress."""
@@ -1963,245 +3079,508 @@ class LotroSpeaker:
             self.stop()
             turn = threading.Event()
             self._pending_turn = turn
+            self._live_priority_event.set()
 
-        text = _strip_lotro_markup(raw_text) or raw_text
-        text = self.apply_pronunciation(text, lang=lang).strip() or text
-        text = _normalize_dialogue_for_tts(text, lang=lang) or text
-
-        use_narrator_mode = self.narrator_mode if narrator_mode is None else bool(narrator_mode)
-        active_narrator_voice = (narrator_voice or self.narrator_voice or "man_male_1").strip()
-
-        with self._synthesis_lock:
-            with self._turn_lock:
-                if turn is not self._pending_turn or turn.is_set() or (canceled and canceled()):
-                    return None
-                self._active_stop_event = turn
-                self._warm_player.cancel = turn
-                self._warm_player.first_block_at = None
-                self._triggered_at = triggered_at
-                self._is_speaking_event.set()
-            try:
-                # Determine category & NPC info
-                preferred_voice_id = None
-                npc_details = None
-                known_categories = {
-                    "elf_female", "elf_male", "man_female", "man_male",
-                    "hobbit_female", "hobbit_male", "dwarf_female", "dwarf_male",
-                    "orc", "troll", "ent", "dead", "narrator",
-                }
-                if use_narrator_mode:
-                    preferred_voice_id = active_narrator_voice
-                    if npc_name_or_category in known_categories:
-                        npc_name = npc_name_or_category
-                    else:
-                        npc_details = self._resolve_npc_details(npc_name_or_category)
-                        npc_name = npc_details["name"]
-
-                    # Look up category of active_narrator_voice from index if available
-                    ref_l = lang if lang in self.indices and self.indices[lang] else "en"
-                    v_info = self.by_voice_id.get(ref_l, {}).get(preferred_voice_id)
-                    category = v_info.get("category", "narrator") if v_info else "narrator"
-                elif npc_name_or_category in known_categories:
-                    category = npc_name_or_category
-                    npc_name = category
-                else:
-                    npc_details = self._resolve_npc_details(npc_name_or_category)
-                    npc_name = npc_details["name"]
-                    category = npc_details["category"]
-                    preferred_voice_id = npc_details["voice_id"]
-
-                voice_id, ref_audio, ref_text, ref_lang = self.select_voice_template(
-                    category, lang=lang, seed_key=npc_name, preferred_voice_id=preferred_voice_id
-                )
-
-                try:
-                    rel_ref_audio = ref_audio.relative_to(self.voices_dir).as_posix()
-                except ValueError:
-                    rel_ref_audio = ref_audio.name
-                meta_payload = {
-                    "voice_id": voice_id,
-                    "ref_audio": rel_ref_audio,
-                    "category": category,
-                    "tts_lang": lang,
-                    "ref_lang": ref_lang,
-                    "narrator_mode": bool(use_narrator_mode),
-                    "npc_name": npc_name,
-                    "npc_id": npc_details.get("npc_id") if npc_details else None,
-                    "db_race": npc_details.get("db_race", "") if npc_details else "",
-                    "db_gender": npc_details.get("db_gender", "") if npc_details else "",
-                }
-                if isinstance(extra_meta, dict):
-                    for ek, ev in extra_meta.items():
-                        if ev is not None:
-                            meta_payload[ek] = ev
-                self.last_spoken_meta = meta_payload
-                if callable(getattr(self, "voice_meta_callback", None)):
-                    try:
-                        self.voice_meta_callback(meta_payload)
-                    except Exception:
-                        pass
-                elif getattr(self, "emit_voice_meta", False):
-                    print(f"[VOICE_META]{json.dumps(meta_payload, ensure_ascii=False)}", flush=True)
-
-                # 1. AUDIO CACHE CHECK
-                cache_dir = self.base_dir / "cache" / "audio"
-                cache_dir.mkdir(parents=True, exist_ok=True)
-
-                # Mixed narration: quoted speech -> NPC voice, unquoted stage directions -> narrator voice
-                mix_plan = None
-                if (
-                    getattr(self, "mixed_narration", True)
-                    and not use_narrator_mode
-                    and category != "narrator"
-                ):
-                    segments = _split_narration_segments(text)
-                    if segments:
-                        try:
-                            ref_l = lang if lang in self.indices and self.indices[lang] else "en"
-                            nv_info = self.by_voice_id.get(ref_l, {}).get(active_narrator_voice)
-                            narr_category = nv_info.get("category", "narrator") if nv_info else "narrator"
-                            n_voice = self.select_voice_template(
-                                narr_category, lang=lang, seed_key="narrator", preferred_voice_id=active_narrator_voice
-                            )
-                            if n_voice[0] != voice_id:
-                                mix_plan = (segments, n_voice, narr_category)
-                        except Exception as e:
-                            print(f"  Notice: Narrator voice for mixed narration unavailable ({e}); using NPC voice only.")
-                if mix_plan:
-                    n_ref_audio = mix_plan[1][1]
-                    n_mtime = int(n_ref_audio.stat().st_mtime) if n_ref_audio.exists() else 0
-                    mix_tag = f"_mix2_{mix_plan[1][0]}_{n_ref_audio.name}_{n_mtime}"
-                else:
-                    mix_tag = ""
-
-                # Refresh live config before hashing so speed/pause changes immediately affect cache key
-                self._dialogue_levels = {}
-                self._dialogue_chain_anchors = {} if self.tts_engine == "qwen3" else None
-                self._speech_settings = (self._get_speed_factor(), self.paragraph_pause_ms / 1000.0)
-                speed_tag = f"_spd{self.speed}" if self.speed != 100 else ""
-                para_tag = f"_pp{self.paragraph_pause_ms}" if self.paragraph_pause_ms != 550 else ""
-
-                # Include engine, reference audio mtime & transcription hash so switching engines or voices never collides
-                ref_mtime = int(ref_audio.stat().st_mtime) if ref_audio.exists() else 0
-                ref_text_hash = hashlib.md5((ref_text or "").encode("utf-8")).hexdigest()[:8]
-                if self.tts_engine == "qwen3" and self.qwen_backend is not None:
-                    cache_prefix = f"{QWEN_WAV_CACHE_VERSION}_{self.qwen_backend.backend_name}_{self.qwen_backend.model_size}"
-                else:
-                    cache_prefix = WAV_CACHE_VERSION
-                text_hash = hashlib.md5(
-                    f"{cache_prefix}_{voice_id}_{ref_audio.name}_{ref_mtime}_{ref_text_hash}_{lang}{speed_tag}{para_tag}{mix_tag}_{text}".encode("utf-8")
-                ).hexdigest()
-                cached_wav = Path(output_path) if output_path else (cache_dir / f"{text_hash}.wav")
-
-                if not output_path and cached_wav.exists() and cached_wav.stat().st_size > 44:
-                    print(f"[{lang.upper()}] [AUDIO CACHE HIT] Playing cached audio instantly for '{npc_name}'...")
-                    self._set_audio_duck(True)
-                    self.play_audio(cached_wav, wait=wait)
-                    return cached_wav
-
-                if use_narrator_mode:
-                    print(f"[{lang.upper()}] [NARRATOR MODE] Speaking for '{npc_name}' using narrator voice '{voice_id}'...")
-                else:
-                    print(f"[{lang.upper()}] Speaking for '{npc_name}' as {category} using template {voice_id}...")
-                print(f"  Reference audio: {ref_audio.name}")
-
-                if self._active_stop_event.is_set():
-                    return None
-
-                # 2. STREAMING OR DIRECT SYNTHESIS
-                if mix_plan:
-                    segments, n_voice, narr_category = mix_plan
-                    n_voice_id, n_ref_audio, n_ref_text, n_ref_lang = n_voice
-                    npc_tuple = (voice_id, ref_lang, ref_audio, ref_text, category)
-                    narr_tuple = (n_voice_id, n_ref_lang, n_ref_audio, n_ref_text, narr_category)
-                    mix_sentences, mix_voices, mix_para_ends = [], [], []
-                    for seg_text, is_narr in segments:
-                        parts = self._split_dialogue_chunks_with_breaks(seg_text, lang=lang)
-                        for idx, (sent, is_para_end) in enumerate(parts):
-                            is_para_end |= idx == len(parts) - 1 and seg_text.endswith("\n\n")
-                            mix_sentences.append(sent)
-                            mix_voices.append(narr_tuple if is_narr else npc_tuple)
-                            mix_para_ends.append(is_para_end)
-                    if mix_sentences:
-                        n_narr = sum(1 for _, nr in segments if nr)
-                        print(f"  Mixed narration: {len(segments) - n_narr} speech + {n_narr} narrator segment(s) (narrator voice: {n_voice_id})")
-                        self._stream_speech(
-                            mix_sentences, voice_id, ref_lang, ref_audio, ref_text, lang, category, cached_wav,
-                            wait=wait, chunk_voices=mix_voices, chunk_paragraph_ends=mix_para_ends, export=bool(output_path),
-                        )
-                        return cached_wav
-
-                chunks_with_breaks = self._split_dialogue_chunks_with_breaks(text, lang=lang)
-                sentences = [c for c, _ in chunks_with_breaks]
-                para_ends = [p for _, p in chunks_with_breaks]
-
-                # If short text (1 sentence and < 140 chars), generate directly and play from RAM immediately
-                first_steps, _ = self._get_diffusion_step_counts()
-                if len(sentences) <= 1 and len(text) < 140:
-                    single_text = sentences[0] if sentences else text
-                    audio_data = self._synthesize_chunk(
-                        single_text, voice_id, ref_lang, ref_audio, ref_text, lang, category, num_step=first_steps
-                    )
-                    if self._active_stop_event.is_set():
+        try:
+            with self._synthesis_lock:
+                with self._turn_lock:
+                    if turn is not self._pending_turn or turn.is_set() or (canceled and canceled()):
                         return None
-                    # Asynchronously write to persistent cache in background daemon thread while playing
-                    if not output_path:
-                        threading.Thread(
-                            target=self._write_wav,
-                            args=(str(cached_wav), audio_data, 24000),
-                            daemon=True
-                        ).start()
-                    else:
-                        self._write_wav(cached_wav, audio_data, 24000)
-                    # Immediate in-memory playback with 0ms disk delay
-                    self._set_audio_duck(True)
-                    self.play_memory_audio(audio_data, sample_rate=24000, wait=wait)
-                    return cached_wav
+                    self._active_stop_event = turn
+                    self._warm_player.cancel = turn
+                    self._warm_player.first_block_at = None
+                    self._triggered_at = triggered_at
+                    self._is_speaking_event.set()
+                try:
+                    plan = self.prepare_dialogue_plan(
+                        raw_text,
+                        npc_name_or_category=npc_name_or_category,
+                        lang=lang,
+                        narrator_mode=narrator_mode,
+                        narrator_voice=narrator_voice,
+                        output_path=output_path,
+                        refresh_config=True,
+                    )
+                    if not plan:
+                        return None
 
-                # For multi-sentence texts, generate and stream sentence by sentence
-                self._stream_speech(
-                    sentences, voice_id, ref_lang, ref_audio, ref_text, lang, category, cached_wav,
-                    wait=wait, chunk_paragraph_ends=para_ends, export=bool(output_path),
-                )
-                return cached_wav
-            finally:
-                self._speech_settings = None
-                self._dialogue_levels = None
-                anchors = getattr(self, "_dialogue_chain_anchors", None)
-                self._dialogue_chain_anchors = None
-                if isinstance(anchors, dict):
-                    for anc in anchors.values():
+                    use_narrator_mode = plan["use_narrator_mode"]
+                    npc_details = plan["npc_details"]
+                    npc_name = plan["npc_name"]
+                    category = plan["category"]
+                    voice_id = plan["voice_id"]
+                    ref_audio = plan["ref_audio"]
+                    ref_text = plan["ref_text"]
+                    ref_lang = plan["ref_lang"]
+                    mix_plan = plan["mix_plan"]
+                    display_text = plan["display_text"]
+                    text = plan["full_tts_text"]
+                    cached_audio = plan["target_audio"]
+                    hit_file = plan["hit_file"]
+                    sub_file = plan["sub_file"]
+
+                    try:
+                        rel_ref_audio = ref_audio.relative_to(self.voices_dir).as_posix()
+                    except ValueError:
+                        rel_ref_audio = ref_audio.name
+                    meta_payload = {
+                        "voice_id": voice_id,
+                        "ref_audio": rel_ref_audio,
+                        "category": category,
+                        "tts_lang": lang,
+                        "ref_lang": ref_lang,
+                        "narrator_mode": bool(use_narrator_mode),
+                        "npc_name": npc_name,
+                        "npc_id": npc_details.get("npc_id") if npc_details else None,
+                        "db_race": npc_details.get("db_race", "") if npc_details else "",
+                        "db_gender": npc_details.get("db_gender", "") if npc_details else "",
+                    }
+                    if isinstance(extra_meta, dict):
+                        for ek, ev in extra_meta.items():
+                            if ev is not None:
+                                meta_payload[ek] = ev
+                    self.last_spoken_meta = meta_payload
+                    if callable(getattr(self, "voice_meta_callback", None)):
                         try:
-                            p = anc.get("voice_ref")
-                            if p:
-                                Path(p).unlink(missing_ok=True)
+                            self.voice_meta_callback(meta_payload)
                         except Exception:
                             pass
-                self._is_speaking_event.clear()
-                if wait or self._active_stop_event.is_set():
-                    self._set_audio_duck(False)
-                if self.tts_engine == "qwen3" and self.qwen_backend is not None and self.low_vram:
-                    try:
-                        self.qwen_backend.clear_vram_cache()
-                    except Exception:
-                        pass
-                elif self.low_vram and self.device == "cuda" and torch is not None:
-                    try:
-                        torch.cuda.empty_cache()
-                    except Exception:
-                        pass
+                    elif getattr(self, "emit_voice_meta", False):
+                        print(f"[VOICE_META]{json.dumps(meta_payload, ensure_ascii=False)}", flush=True)
+
+                    plan["cache_dir"].mkdir(parents=True, exist_ok=True)
+                    self._dialogue_levels = {}
+                    # Only use throwaway chain anchors on high-VRAM CUDA live playback; on CPU/Low-End GPU
+                    # re-encoding a temp WAV adds ~950ms on chunk 2 and evicts reusable NPC voice prompts.
+                    self._dialogue_chain_anchors = (
+                        {} if (self.tts_engine == "qwen3" and self.device == "cuda" and not self.low_vram) else None
+                    )
+                    self._speech_settings = (self._get_speed_factor(), self.paragraph_pause_ms / 1000.0)
+
+                    # 1. AUDIO CACHE HIT
+                    if hit_file is not None:
+                        print(f"[{lang.upper()}] [AUDIO CACHE HIT] Playing cached audio instantly for '{npc_name}'...")
+                        timings = None
+                        if sub_file.exists():
+                            try:
+                                loaded = json.loads(sub_file.read_text(encoding="utf-8"))
+                                if isinstance(loaded, list) and loaded:
+                                    timings = loaded
+                            except Exception:
+                                timings = None
+                        total_dur = None
+                        try:
+                            total_dur = float(sf.info(str(hit_file)).duration)
+                        except Exception:
+                            total_dur = None
+                        if not timings:
+                            if total_dur is not None:
+                                timings = _estimate_proportional_subtitles(
+                                    plan["display_sentences"] or [display_text],
+                                    total_dur,
+                                    narr_flags=plan["narr_flags"],
+                                )
+                            else:
+                                timings = [{"t": 0.0, "d": max(1.0, len(display_text) / 14.0), "text": display_text}]
+                        else:
+                            for idx, item in enumerate(timings):
+                                if "d" not in item or item["d"] is None:
+                                    t_cur = float(item.get("t", 0.0))
+                                    if idx + 1 < len(timings):
+                                        d_est = float(timings[idx + 1].get("t", t_cur)) - t_cur
+                                    elif total_dur is not None:
+                                        d_est = total_dur - t_cur
+                                    else:
+                                        d_est = len(str(item.get("text", ""))) / 14.0
+                                    item["d"] = round(max(0.2, d_est), 3)
+                        self._emit_subtitle("schedule", timings)
+                        self._set_audio_duck(True)
+                        self.play_audio(hit_file, wait=wait)
+                        return hit_file
+
+                    if use_narrator_mode:
+                        print(f"[{lang.upper()}] [NARRATOR MODE] Speaking for '{npc_name}' using narrator voice '{voice_id}'...")
+                    else:
+                        print(f"[{lang.upper()}] Speaking for '{npc_name}' as {category} using template {voice_id}...")
+                    print(f"  Reference audio: {ref_audio.name}")
+
+                    if self._active_stop_event.is_set():
+                        return None
+
+                    sentences = plan["tts_sentences"]
+                    display_sentences = plan["display_sentences"]
+                    chunk_voices = plan["chunk_voices"]
+                    para_ends = plan["para_ends"]
+                    narr_flags = plan["narr_flags"]
+
+                    # 2. STREAMING OR DIRECT SYNTHESIS
+                    if mix_plan and chunk_voices:
+                        segments = mix_plan[0]
+                        n_narr = sum(1 for _, nr in segments if nr)
+                        print(f"  Mixed narration: {len(segments) - n_narr} speech + {n_narr} narrator segment(s) (narrator voice: {mix_plan[1][0]})")
+                        self._stream_speech(
+                            sentences, voice_id, ref_lang, ref_audio, ref_text, lang, category, cached_audio,
+                            wait=wait, chunk_voices=chunk_voices, chunk_paragraph_ends=para_ends,
+                            export=bool(output_path), display_sentences=display_sentences,
+                            chunk_narr_flags=narr_flags, sub_file=None if output_path else sub_file,
+                        )
+                        return cached_audio
+
+                    first_steps, _ = self._get_diffusion_step_counts()
+                    qwen_can_stream = (
+                        self.tts_engine == "qwen3"
+                        and self.qwen_backend is not None
+                        and getattr(self.qwen_backend, "supports_streaming", False)
+                        and not output_path
+                    )
+                    if len(sentences) <= 1 and len(text) < 140 and not qwen_can_stream:
+                        single_text = sentences[0] if sentences else text
+                        single_display = display_sentences[0] if display_sentences else display_text
+                        pause_s = self._chunk_pause_sec(single_text, is_paragraph_end=False)
+                        audio_data = self._synthesize_chunk(
+                            single_text, voice_id, ref_lang, ref_audio, ref_text, lang, category, num_step=first_steps
+                        )
+                        if self._active_stop_event.is_set():
+                            return None
+                        speech_dur = round(max(0.15, len(audio_data) / 24000.0 - pause_s), 3)
+                        single_timing = [{"t": 0.0, "d": speech_dur, "text": single_display}]
+                        if not output_path:
+                            threading.Thread(
+                                target=_write_audio_cache,
+                                args=(cached_audio, audio_data, 24000),
+                                daemon=True
+                            ).start()
+                            threading.Thread(
+                                target=_write_subtitle_timings,
+                                args=(sub_file, single_timing),
+                                daemon=True
+                            ).start()
+                        else:
+                            _write_audio_cache(cached_audio, audio_data, 24000)
+                        self._emit_subtitle("schedule", single_timing)
+                        self._set_audio_duck(True)
+                        self.play_memory_audio(audio_data, sample_rate=24000, wait=wait)
+                        return cached_audio
+
+                    self._stream_speech(
+                        sentences, voice_id, ref_lang, ref_audio, ref_text, lang, category, cached_audio,
+                        wait=wait, chunk_paragraph_ends=para_ends, export=bool(output_path),
+                        display_sentences=display_sentences, chunk_narr_flags=narr_flags,
+                        sub_file=None if output_path else sub_file,
+                    )
+                    return cached_audio
+                finally:
+                    self._speech_settings = None
+                    self._dialogue_levels = None
+                    anchors = getattr(self, "_dialogue_chain_anchors", None)
+                    self._dialogue_chain_anchors = None
+                    self._cleanup_chain_anchors(anchors)
+                    self._is_speaking_event.clear()
+                    if wait or self._active_stop_event.is_set():
+                        self._set_audio_duck(False)
+                        self._emit_subtitle("clear", None)
+                    if self.tts_engine == "qwen3" and self.qwen_backend is not None and self.low_vram:
+                        try:
+                            self.qwen_backend.clear_vram_cache()
+                        except Exception:
+                            pass
+                    elif self.low_vram and self.device == "cuda" and torch is not None:
+                        try:
+                            torch.cuda.empty_cache()
+                        except Exception:
+                            pass
+        finally:
+            with self._turn_lock:
+                if turn is self._pending_turn:
+                    self._live_priority_event.clear()
 
     @staticmethod
     def _write_wav(path, audio, rate):
-        path = Path(path)
-        tmp = path.with_name(f".{path.stem}.{os.getpid()}.{threading.get_ident()}.tmp.wav")
-        try:
-            sf.write(str(tmp), audio, rate)
-            os.replace(tmp, path)
-        finally:
-            tmp.unlink(missing_ok=True)
+        _write_audio_cache(Path(path), audio, rate)
 
-    def _stream_speech(self, sentences, voice_id, ref_lang, ref_audio, ref_text, lang, category, final_cached_wav, wait: bool = False, chunk_voices=None, chunk_paragraph_ends=None, export=False):
+    def _stream_qwen_chunk(
+        self,
+        chunk_idx: int,
+        text_chunk: str,
+        disp_text: str,
+        next_disp: str,
+        disp_list: list[str],
+        narr_list: list[bool],
+        is_narr: bool,
+        voice_id: str,
+        ref_lang: str,
+        ref_audio,
+        ref_text: str,
+        lang: str,
+        category: str,
+        pause_s: float,
+        lead_pad_s: float,
+        audio_queue,
+        stop_event: threading.Event,
+    ):
+        """
+        Sub-sentence SSE streaming synthesis & playback for Qwen3-TTS (audio.cpp) across all chunks.
+        Streams PCM deltas directly into WarmAudioPlayer with stateful high-shelf EQ (zero clicks),
+        K-weighted loudness matching (speech_levels parity), adaptive zero-stutter prebuffering
+        (~50-100ms TTFA on GPU; ~2.8-3.2s on CPU instead of 8-15s, and ~1s inter-chunk gap on CPU
+        instead of 7-10s), and exact subtitle synchronization via audio_queue.
+        Returns (cached_chunk_wav, speech_dur_s) or None on fallback/cancel.
+        """
+        if not (hasattr(self, "_warm_player") and self._warm_player):
+            return None
+        if not self._warm_player._active:
+            self._warm_player._ensure_current_output_device()
+        if not self._warm_player._active:
+            return None
+
+        speed = self._speech_settings[0] if self._speech_settings else self._get_speed_factor()
+        if abs(float(speed) - 1.0) >= 0.025 or len((text_chunk or "").strip()) < 18:
+            return None
+
+        prompt, _ = self._get_voice_prompt_and_duration(voice_id, ref_lang, ref_audio, ref_text)
+        base_seed = int(hashlib.md5(f"{voice_id}".encode("utf-8")).hexdigest()[:8], 16) % 100000
+        sr = 24000
+        est_dur_s = max(1.2, len(text_chunk.strip()) / 14.5)
+        is_gpu = getattr(self.qwen_backend, "hw_backend", "cpu") in ("cuda", "vulkan")
+        queued_secs_fn = getattr(self._warm_player, "queued_seconds", None)
+
+        try:
+            from scipy.signal import sosfilt
+            from speech_levels import _k_weighting, _loudness
+            sos = self._high_shelf_sos(sample_rate=sr, freq=2400.0, gain_db=2.5)
+            zi = np.zeros((1, 2), dtype=np.float64)
+            use_eq = True
+        except Exception:
+            sos = None
+            zi = None
+            use_eq = False
+
+        raw_deltas: list[np.ndarray] = []
+        prebuf_eq: list[np.ndarray] = []
+        prebuf_samples = 0
+        started = False
+        streamed_samples = 0
+        stream_gain = 1.0
+        prev_delta_at: float | None = None
+        ema_rtf: float | None = None
+        delta_count = 0
+        done_event = threading.Event()
+        total_dur_box = [est_dur_s]
+        speech_dur_box = [est_dur_s]
+
+        def _apply_gain_and_soft_limit(blk: np.ndarray, gain_lin: float) -> np.ndarray:
+            out = (blk * np.float32(gain_lin)).astype(np.float32, copy=False)
+            hot = np.abs(out) > 0.85
+            if hot.any():
+                out = out.copy()
+                peaks = out[hot]
+                out[hot] = np.sign(peaks) * (0.85 + 0.10 * np.tanh((np.abs(peaks) - 0.85) / 0.10))
+            return out
+
+        def _calibrate_gain(buf: np.ndarray) -> tuple[float, float | None, float | None]:
+            levels = getattr(self, "_dialogue_levels", None)
+            if isinstance(levels, dict) and (ref_lang, voice_id) in levels:
+                g_db, lvl = levels[(ref_lang, voice_id)]
+                return float(10.0 ** (float(g_db) / 20.0)), float(g_db), float(lvl)
+            try:
+                power = sosfilt(_k_weighting(sr), buf) ** 2
+                hop = max(1, round(0.1 * sr))
+                win = min(4 * hop, buf.size)
+                if buf.size >= win:
+                    sums = np.cumsum(np.r_[0.0, power])
+                    blocks = (sums[win::hop] - sums[:-win:hop]) / win
+                    active = blocks[blocks > 1e-5]
+                    if active.size:
+                        active = active[active >= active.mean() * 0.1]
+                        lvl = _loudness(active.mean())
+                        gain_db = float(np.clip(-21.0 - lvl, -6.0, 4.5))
+                        return float(10.0 ** (gain_db / 20.0)), gain_db, lvl
+            except Exception:
+                pass
+            return 1.35, 2.6, -23.6
+
+        def _flush_prebuffer(is_complete: bool = False):
+            nonlocal started, streamed_samples, stream_gain
+            if not prebuf_eq:
+                return
+            buf = np.concatenate(prebuf_eq) if len(prebuf_eq) > 1 else prebuf_eq[0]
+            prebuf_eq.clear()
+
+            # Trim leading dead silence before first speech attack
+            act = np.flatnonzero(np.abs(buf) > 0.005)
+            if act.size > 0:
+                s0 = max(0, int(act[0]) - int(0.035 * sr))
+                buf = buf[s0:]
+            if is_complete and act.size > 0:
+                act2 = np.flatnonzero(np.abs(buf) > 0.005)
+                if act2.size > 0:
+                    e1 = min(buf.size, int(act2[-1]) + int(0.110 * sr))
+                    buf = buf[:e1]
+            if buf.size == 0:
+                return
+
+            stream_gain, g_db, lvl = _calibrate_gain(buf)
+            if isinstance(getattr(self, "_dialogue_levels", None), dict) and g_db is not None and lvl is not None:
+                self._dialogue_levels.setdefault((ref_lang, voice_id), (g_db, lvl))
+
+            blk = _apply_gain_and_soft_limit(buf, stream_gain)
+            fade_n = min(int(0.003 * sr), blk.size // 4)
+            if fade_n > 1:
+                blk = blk.copy()
+                blk[:fade_n] *= np.linspace(0.0, 1.0, fade_n, dtype=np.float32)
+            if is_complete and fade_n > 1:
+                blk[-fade_n:] *= np.linspace(1.0, 0.0, fade_n, dtype=np.float32)
+
+            if lead_pad_s > 0.0:
+                blk = np.concatenate([np.zeros(int(lead_pad_s * sr), dtype=np.float32), blk])
+
+            ahead_s = float(queued_secs_fn()) if callable(queued_secs_fn) else 0.0
+            vol_scale = self._get_volume_scale()
+            if chunk_idx == 0:
+                self._set_audio_duck(True)
+            play_started_at = time.monotonic() + ahead_s
+            self._warm_player.play(blk, vol_scale=vol_scale)
+            streamed_samples += blk.size
+            started = True
+            if is_complete:
+                speech_dur_box[0] = max(0.15, (blk.size / float(sr)) - lead_pad_s)
+            audio_queue.put((
+                "__stream_sub__",
+                play_started_at,
+                done_event,
+                total_dur_box,
+                chunk_idx,
+                disp_text,
+                next_disp,
+                speech_dur_box,
+                is_narr,
+                lead_pad_s,
+            ))
+            if chunk_idx == 0:
+                print("  First sentence streaming live.")
+
+        try:
+            for raw_delta in self.qwen_backend.synthesize_stream(
+                text=text_chunk,
+                voice_handle=prompt,
+                lang=lang,
+                seed=base_seed,
+                cancel_event=stop_event,
+            ):
+                if stop_event.is_set():
+                    self._warm_player.stop()
+                    return None
+                raw_deltas.append(raw_delta)
+                delta_count += 1
+                now = time.monotonic()
+                delta_s = raw_delta.size / float(sr)
+                if prev_delta_at is not None and delta_s >= 0.25:
+                    inst_rtf = max(0.1, (now - prev_delta_at) / delta_s)
+                    ema_rtf = inst_rtf if ema_rtf is None else (0.55 * inst_rtf + 0.45 * ema_rtf)
+                prev_delta_at = now
+
+                if use_eq:
+                    eq_blk, zi = sosfilt(sos, raw_delta, zi=zi)
+                    eq_blk = eq_blk.astype(np.float32)
+                else:
+                    eq_blk = raw_delta
+
+                if not started:
+                    prebuf_eq.append(eq_blk)
+                    prebuf_samples += eq_blk.size
+                    buf_s = prebuf_samples / float(sr)
+                    if is_gpu:
+                        if buf_s >= 0.24:
+                            _flush_prebuffer(is_complete=False)
+                    else:
+                        # Measure steady-state incremental RTF (deltas >= 0.25s) so slow CPUs
+                        # auto-buffer without stuttering while fast CPUs flush around ~2.8-3.1s.
+                        if delta_count >= 3 and buf_s >= 0.50:
+                            eff_rtf = max(1.0, (ema_rtf if ema_rtf is not None else 1.25) + 0.06)
+                            rem_est = max(0.0, est_dur_s - buf_s)
+                            ahead_s = float(queued_secs_fn()) if callable(queued_secs_fn) else 0.0
+                            need_buf = min(
+                                est_dur_s * 0.78,
+                                max(0.55, rem_est * max(0.0, eff_rtf - 1.0) + 0.35 - ahead_s),
+                            )
+                            if buf_s >= need_buf:
+                                _flush_prebuffer(is_complete=False)
+                else:
+                    blk = _apply_gain_and_soft_limit(eq_blk, stream_gain)
+                    self._warm_player.play(blk, vol_scale=self._get_volume_scale())
+                    streamed_samples += blk.size
+                    self._refresh_playback_gain()
+        except Exception as e:
+            if not started:
+                print(f"[Qwen3-TTS] Streaming fallback to offline synthesis ({e})")
+                return None
+            print(f"[Qwen3-TTS] Stream interrupted: {e}")
+        finally:
+            if started:
+                # Append anti-click tail ramp + inter-sentence/paragraph pause before signaling completion
+                if not stop_event.is_set() and raw_deltas:
+                    tail_val = float(raw_deltas[-1][-1]) * stream_gain if raw_deltas[-1].size else 0.0
+                    tail_val = max(-0.95, min(0.95, tail_val))
+                    ramp_n = int(0.004 * sr)
+                    tail_parts = []
+                    if abs(tail_val) > 1e-4:
+                        tail_parts.append(np.linspace(tail_val, 0.0, ramp_n, dtype=np.float32))
+                    if pause_s > 0.0:
+                        tail_parts.append(np.zeros(max(0, int(pause_s * sr)), dtype=np.float32))
+                    if tail_parts:
+                        tail_blk = np.concatenate(tail_parts) if len(tail_parts) > 1 else tail_parts[0]
+                        self._warm_player.play(tail_blk, vol_scale=self._get_volume_scale())
+                        streamed_samples += tail_blk.size
+                total_dur_box[0] = streamed_samples / float(sr)
+                done_event.set()
+
+        if stop_event.is_set() or not raw_deltas:
+            return None
+
+        if not started:
+            _flush_prebuffer(is_complete=True)
+            if started:
+                if pause_s > 0.0:
+                    self._warm_player.play(np.zeros(max(0, int(pause_s * sr)), dtype=np.float32), vol_scale=self._get_volume_scale())
+                    streamed_samples += int(pause_s * sr)
+                total_dur_box[0] = streamed_samples / float(sr)
+                done_event.set()
+        if not started:
+            return None
+
+        # Build clean, identically leveled waveform for disk cache (.ogg) & exact timing sidecar
+        full_raw = np.concatenate(raw_deltas) if len(raw_deltas) > 1 else raw_deltas[0]
+        trimmed = self._trim_raw_chunk(full_raw, sample_rate=sr)
+        if (speed >= 0.95 and category not in ("ent", "dead")
+                and not re.search(r"\.\.\.|…|[—–]", text_chunk)):
+            trimmed = self._shorten_internal_pauses(trimmed)
+        cached_chunk = self._clean_generated_chunk(
+            trimmed, sample_rate=sr, pretrimmed=True, pause_s=pause_s,
+            voice=(ref_lang, voice_id), append_pause=True,
+        )
+        if lead_pad_s > 0.0:
+            cached_chunk = np.concatenate([np.zeros(int(lead_pad_s * sr), dtype=cached_chunk.dtype), cached_chunk])
+        speech_dur_s = max(0.15, (cached_chunk.size / float(sr)) - lead_pad_s - pause_s)
+        return cached_chunk, speech_dur_s
+
+    def _stream_speech(
+        self,
+        sentences,
+        voice_id,
+        ref_lang,
+        ref_audio,
+        ref_text,
+        lang,
+        category,
+        final_cached_wav,
+        wait: bool = False,
+        chunk_voices=None,
+        chunk_paragraph_ends=None,
+        export=False,
+        display_sentences=None,
+        chunk_narr_flags=None,
+        sub_file: Path | None = None,
+    ):
         """Generates and plays sentences sequentially with zero wait-time between chunks and instant cancellation support.
         Optional chunk_voices: per-sentence (voice_id, ref_lang, ref_audio, ref_text, category) tuples for mixed narration."""
         import queue
@@ -2209,6 +3588,9 @@ class LotroSpeaker:
         audio_queue = queue.Queue()
         synthesis_done = threading.Event()
         all_chunks = []
+        chunk_timings_meta: list[tuple[float, float, str, bool]] = []
+        disp_list = display_sentences if (display_sentences and len(display_sentences) == len(sentences)) else list(sentences)
+        narr_list = [bool(chunk_narr_flags[i]) if (chunk_narr_flags and i < len(chunk_narr_flags)) else False for i in range(len(sentences))]
 
         stop_event = self._active_stop_event
 
@@ -2217,7 +3599,7 @@ class LotroSpeaker:
 
             while not stop_event.is_set():
                 try:
-                    chunk = audio_queue.get(timeout=0.1)
+                    item = audio_queue.get(timeout=0.1)
                 except queue.Empty:
                     if synthesis_done.is_set():
                         break
@@ -2227,22 +3609,88 @@ class LotroSpeaker:
                     audio_queue.task_done()
                     break
 
-                vol_scale = self._get_volume_scale()
-
-                # 1. Warm persistent stream fast path (0ms latency, zero gap between sentences)
-                if hasattr(self, "_warm_player") and self._warm_player and self._warm_player._active:
-                    self._warm_player.play(chunk, vol_scale=vol_scale)
-                    chunk_dur = len(chunk) / 24000.0
-                    t0 = time.time()
-                    while (time.time() - t0) < chunk_dur:
+                # Synchronization & subtitle sentinel for chunks streamed directly into WarmAudioPlayer
+                if isinstance(item[0], str) and item[0] == "__stream_sub__":
+                    (
+                        _,
+                        start_mono,
+                        done_ev,
+                        total_dur_box,
+                        s_idx,
+                        disp_text,
+                        next_disp,
+                        speech_dur_box,
+                        is_narr,
+                        lead_pad_s,
+                    ) = item
+                    while time.monotonic() < start_mono:
                         self._refresh_playback_gain()
                         if stop_event.is_set():
-                            self._warm_player.stop()
+                            if hasattr(self, "_warm_player") and self._warm_player:
+                                self._warm_player.stop()
                             break
                         time.sleep(0.015)
+                    if not stop_event.is_set():
+                        self._emit_subtitle("stream_sentence", {
+                            "index": s_idx,
+                            "text": disp_text,
+                            "d": round(float(speech_dur_box[0]), 3),
+                            "lead_pad": round(float(lead_pad_s), 3),
+                            "next_text": next_disp,
+                            "all_sentences": disp_list,
+                            "narr": is_narr,
+                            "all_narr": narr_list,
+                        })
+                        while not stop_event.is_set():
+                            self._refresh_playback_gain()
+                            if done_ev.is_set() and time.monotonic() >= (start_mono + float(total_dur_box[0])):
+                                break
+                            time.sleep(0.015)
+                        if stop_event.is_set() and hasattr(self, "_warm_player") and self._warm_player:
+                            self._warm_player.stop()
                     audio_queue.task_done()
                     continue
 
+                chunk, s_idx, disp_text, next_disp, speech_dur, is_narr, lead_pad_s = item
+                vol_scale = self._get_volume_scale()
+
+                # 1. Warm persistent stream fast path (0ms latency, zero gap between sentences, auto device switch)
+                if hasattr(self, "_warm_player") and self._warm_player:
+                    if not self._warm_player._active:
+                        self._warm_player._ensure_current_output_device()
+                    if self._warm_player._active:
+                        self._warm_player.play(chunk, vol_scale=vol_scale)
+                        self._emit_subtitle("stream_sentence", {
+                            "index": s_idx,
+                            "text": disp_text,
+                            "d": round(speech_dur, 3),
+                            "lead_pad": round(lead_pad_s, 3),
+                            "next_text": next_disp,
+                            "all_sentences": disp_list,
+                            "narr": is_narr,
+                            "all_narr": narr_list,
+                        })
+                        chunk_dur = len(chunk) / 24000.0
+                        t0 = time.time()
+                        while (time.time() - t0) < chunk_dur:
+                            self._refresh_playback_gain()
+                            if stop_event.is_set():
+                                self._warm_player.stop()
+                                break
+                            time.sleep(0.015)
+                        audio_queue.task_done()
+                        continue
+
+                self._emit_subtitle("stream_sentence", {
+                    "index": s_idx,
+                    "text": disp_text,
+                    "d": round(speech_dur, 3),
+                    "lead_pad": round(lead_pad_s, 3),
+                    "next_text": next_disp,
+                    "all_sentences": disp_list,
+                    "narr": is_narr,
+                    "all_narr": narr_list,
+                })
                 scaled_chunk = np.clip(chunk * vol_scale, -1.0, 1.0) if vol_scale < 0.999 else chunk
                 # 2. Try sounddevice fallback (Cross-platform: Windows, Linux, macOS)
                 played = False
@@ -2330,22 +3778,73 @@ class LotroSpeaker:
                 else:
                     c_voice_id, c_ref_lang, c_ref_audio, c_ref_text, c_category = voice_id, ref_lang, ref_audio, ref_text, category
                 is_para_end = bool(chunk_paragraph_ends[i]) if (chunk_paragraph_ends and i < len(chunk_paragraph_ends)) else False
+                pause_s = self._chunk_pause_sec(sent, is_paragraph_end=is_para_end)
+                next_disp = disp_list[i + 1] if (i + 1) < len(disp_list) else ""
+
+                lead_pad_s = 0.0
+                if (
+                    chunk_voices
+                    and i > 0
+                    and not (chunk_paragraph_ends and chunk_paragraph_ends[i - 1])
+                    and chunk_voices[i][0] != chunk_voices[i - 1][0]
+                ):
+                    lead_pad_s = 0.22
+
+                # Sub-sentence SSE streaming for all chunks on Qwen3-TTS (audio.cpp):
+                # cuts TTFA by 3x-25x and eliminates 7-10s offline inter-sentence walls on CPU!
+                if (
+                    not export
+                    and self.tts_engine == "qwen3"
+                    and self.qwen_backend is not None
+                    and getattr(self.qwen_backend, "supports_streaming", False)
+                ):
+                    streamed = self._stream_qwen_chunk(
+                        chunk_idx=i,
+                        text_chunk=sent,
+                        disp_text=disp_list[i],
+                        next_disp=next_disp,
+                        disp_list=disp_list,
+                        narr_list=narr_list,
+                        is_narr=narr_list[i],
+                        voice_id=c_voice_id,
+                        ref_lang=c_ref_lang,
+                        ref_audio=c_ref_audio,
+                        ref_text=c_ref_text,
+                        lang=lang,
+                        category=c_category,
+                        pause_s=pause_s,
+                        lead_pad_s=lead_pad_s,
+                        audio_queue=audio_queue,
+                        stop_event=self._active_stop_event,
+                    )
+                    if self._active_stop_event.is_set():
+                        print("  [LOTRO-TTS] Synthesis canceled during streaming.")
+                        break
+                    if streamed is not None:
+                        cached_c, speech_dur = streamed
+                        all_chunks.append(cached_c)
+                        chunk_timings_meta.append((lead_pad_s, speech_dur, disp_list[i], narr_list[i]))
+                        continue
+
                 chunk = self._synthesize_chunk(
                     sent, c_voice_id, c_ref_lang, c_ref_audio, c_ref_text, lang, c_category,
                     num_step=step_count, is_paragraph_end=is_para_end, continuation=i > 0,
                 )
                 # Short natural pause whenever the speaker switches between NPC and narrator
-                if chunk_voices and i > 0 and not (chunk_paragraph_ends and chunk_paragraph_ends[i - 1]) and chunk_voices[i][0] != chunk_voices[i - 1][0] and chunk is not None:
-                    chunk = np.concatenate([np.zeros(int(0.22 * 24000), dtype=np.asarray(chunk).dtype), chunk])
+                if lead_pad_s > 0.0 and chunk is not None:
+                    chunk = np.concatenate([np.zeros(int(lead_pad_s * 24000), dtype=np.asarray(chunk).dtype), chunk])
                 if self._active_stop_event.is_set():
                     print("  [LOTRO-TTS] Synthesis canceled after chunk.")
                     break
 
+                total_chunk_s = len(chunk) / 24000.0
+                speech_dur = max(0.15, total_chunk_s - lead_pad_s - pause_s)
                 all_chunks.append(chunk)
+                chunk_timings_meta.append((lead_pad_s, speech_dur, disp_list[i], narr_list[i]))
                 if i == 0:
                     self._set_audio_duck(True)
                     print("  First sentence ready for playback.")
-                audio_queue.put(chunk)
+                audio_queue.put((chunk, i, disp_list[i], next_disp, speech_dur, narr_list[i], lead_pad_s))
         finally:
             synthesis_done.set()
             play_t.join(timeout=0.5 if self._active_stop_event.is_set() else None)
@@ -2358,13 +3857,29 @@ class LotroSpeaker:
         if all_chunks and not self._active_stop_event.is_set() and len(all_chunks) == len(sentences):
             full_audio = np.concatenate(all_chunks)
             if export:
-                self._write_wav(final_cached_wav, full_audio, 24000)
+                _write_audio_cache(final_cached_wav, full_audio, 24000)
                 return
             threading.Thread(
-                target=self._write_wav,
-                args=(str(final_cached_wav), full_audio, 24000),
+                target=_write_audio_cache,
+                args=(final_cached_wav, full_audio, 24000),
                 daemon=True
             ).start()
+            if sub_file is not None:
+                timings = []
+                t_offset = 0.0
+                for c_wav, (lead_s, sp_dur, d_txt, is_n) in zip(all_chunks, chunk_timings_meta):
+                    timings.append({
+                        "t": round(t_offset + lead_s, 3),
+                        "d": round(sp_dur, 3),
+                        "text": d_txt,
+                        "narr": is_n,
+                    })
+                    t_offset += len(c_wav) / 24000.0
+                threading.Thread(
+                    target=_write_subtitle_timings,
+                    args=(sub_file, timings),
+                    daemon=True,
+                ).start()
 
     def _refresh_playback_gain(self):
         # Log outside the real-time callback. Queue mode includes time spent waiting.
@@ -2443,14 +3958,17 @@ class LotroSpeaker:
         vol_scale = self._get_volume_scale()
         duration_sec = float(len(audio_data)) / float(sample_rate or 24000)
 
-        # 1. Warm persistent stream fast path (0ms start delay)
-        if hasattr(self, "_warm_player") and self._warm_player and self._warm_player._active:
-            self._warm_player.play(audio_data, vol_scale=vol_scale)
-            if wait:
-                while not self._active_stop_event.is_set() and self._warm_player.is_playing():
-                    self._refresh_playback_gain()
-                    time.sleep(0.025)
-            return
+        # 1. Warm persistent stream fast path (0ms start delay + auto device switch)
+        if hasattr(self, "_warm_player") and self._warm_player:
+            if not self._warm_player._active:
+                self._warm_player._ensure_current_output_device()
+            if self._warm_player._active:
+                self._warm_player.play(audio_data, vol_scale=vol_scale)
+                if wait:
+                    while not self._active_stop_event.is_set() and self._warm_player.is_playing():
+                        self._refresh_playback_gain()
+                        time.sleep(0.025)
+                return
 
         # Apply software audio scaling on all platforms so volume is reliably respected
         if vol_scale < 0.999:
