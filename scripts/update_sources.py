@@ -28,6 +28,19 @@ logger = logging.getLogger("LOTRO-TTS-Updater")
 
 # GitHub source URLs mapped to local relative file paths
 SOURCES = [
+    # LOTRO-TTS official NPC metadata & pronunciation data (user *_custom.json files are never touched)
+    {
+        "name": "npc_races.json",
+        "rel_path": Path("npc") / "npc_races.json",
+        "url": "https://raw.githubusercontent.com/ElianMoirtide/LOTRO-TTS/main/src/npc/npc_races.json",
+    },
+    {
+        "name": "pronunciation.json",
+        "rel_path": Path("data") / "pronunciation.json",
+        "root": "base",
+        "url": "https://raw.githubusercontent.com/ElianMoirtide/LOTRO-TTS/main/data/pronunciation.json",
+        "optional": True,
+    },
     # NPC data
     {
         "name": "npc.xml",
@@ -240,10 +253,11 @@ def download_file(url: str, target_path: Path, cached_etag: str | None, force: b
         return False, None
 
 
-def update_all(src_dir: Path, force: bool = False, generate_db: bool = False, workers: int = 5):
-    """Updates all source XML files in parallel using a thread pool."""
+def update_all(src_dir: Path, force: bool = False, generate_db: bool = False, workers: int = 5, app_version: str | None = None):
+    """Updates all source XML & JSON data files in parallel using a thread pool."""
     start_time = time.time()
-    logger.info("Starting LOTRO source XML update...")
+    base_dir = src_dir.parent
+    logger.info("Starting LOTRO source XML & JSON data update...")
     logger.info(f"Target directory: {src_dir}")
     logger.info(f"Parallel download threads: {workers}")
 
@@ -254,12 +268,22 @@ def update_all(src_dir: Path, force: bool = False, generate_db: bool = False, wo
     updated_count = 0
     total_files = len(SOURCES)
 
+    def etag_key_for(item: dict) -> str:
+        rel = item["rel_path"]
+        return str(rel)
+
+    def get_cached_etag(item: dict) -> str | None:
+        key = etag_key_for(item)
+        alt_key = key.replace("\\", "/") if "\\" in key else key.replace("/", "\\")
+        return etags.get(key) or etags.get(alt_key)
+
     def process_source(idx: int, item: dict) -> tuple[dict, bool, str | None]:
         name = item["name"]
-        target = src_dir / item["rel_path"]
+        target_root = base_dir if item.get("root") == "base" else src_dir
+        target = target_root / item["rel_path"]
         url = item["url"]
         with etags_lock:
-            cached_etag = etags.get(str(item["rel_path"]))
+            cached_etag = get_cached_etag(item)
 
         logger.info(f"[{idx}/{total_files}] Checking {name}...")
         was_updated, new_etag = download_file(
@@ -277,7 +301,7 @@ def update_all(src_dir: Path, force: bool = False, generate_db: bool = False, wo
                 item, was_updated, new_etag = future.result()
                 if new_etag:
                     with etags_lock:
-                        etags[str(item["rel_path"])] = new_etag
+                        etags[etag_key_for(item)] = new_etag
                 if was_updated:
                     updated_count += 1
             except Exception as e:
@@ -297,7 +321,7 @@ def update_all(src_dir: Path, force: bool = False, generate_db: bool = False, wo
                 scripts_dir = Path(__file__).resolve().parent
                 sys.path.insert(0, str(scripts_dir))
                 import generate_db as gen_module
-                gen_module.generate_database(src_dir, src_dir.parent / "data" / "lotro.db")
+                gen_module.generate_database(src_dir, base_dir / "data" / "lotro.db", app_version=app_version)
             except Exception as e:
                 logger.error(f"Failed to automatically regenerate database: {e}")
 
@@ -306,7 +330,7 @@ def main():
     script_dir = Path(__file__).resolve().parent
     default_root = script_dir.parent
 
-    parser = argparse.ArgumentParser(description="Update LOTRO-TTS source XML files from GitHub.")
+    parser = argparse.ArgumentParser(description="Update LOTRO-TTS source XML & JSON data files from GitHub.")
     parser.add_argument(
         "--src",
         type=Path,
@@ -326,6 +350,12 @@ def main():
         help="Automatically regenerate SQLite database after update."
     )
     parser.add_argument(
+        "--app-version",
+        type=str,
+        default=None,
+        help="App version label recorded in lotro.db metadata when regenerating the database."
+    )
+    parser.add_argument(
         "--workers",
         "-w",
         type=int,
@@ -334,7 +364,7 @@ def main():
     )
 
     args = parser.parse_args()
-    update_all(args.src, force=args.force, generate_db=args.generate_db, workers=args.workers)
+    update_all(args.src, force=args.force, generate_db=args.generate_db, workers=args.workers, app_version=args.app_version)
 
 
 if __name__ == "__main__":

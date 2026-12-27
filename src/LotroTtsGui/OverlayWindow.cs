@@ -1602,6 +1602,14 @@ namespace LotroTtsGui
             portraitMonogram.Text = code;
         }
 
+        private void EnsureTopmostOrder()
+        {
+            if (!isDisposed && IsVisible)
+            {
+                ApplyWin32OverlayStyles();
+            }
+        }
+
         // ------------------------------------------------------------------
         // Public API (called from MainWindow on UI thread)
         // ------------------------------------------------------------------
@@ -1613,6 +1621,7 @@ namespace LotroTtsGui
             nowPlayingCategory = (category ?? "").Trim();
             subtitleCanvas.Clear();
             RefreshUi();
+            EnsureTopmostOrder();
         }
 
         public void ClearNowPlaying()
@@ -1636,6 +1645,7 @@ namespace LotroTtsGui
         {
             subtitleCanvas.SetSchedule(entries);
             RefreshUi();
+            EnsureTopmostOrder();
         }
 
         public void SetStreamSentence(
@@ -1644,12 +1654,17 @@ namespace LotroTtsGui
         {
             subtitleCanvas.SetStreamSentence(text, duration, leadPad, nextText, index, allSentences, isNarr, allNarr);
             RefreshUi();
+            if (index == 0)
+            {
+                EnsureTopmostOrder();
+            }
         }
 
         public void SetSubtitleText(string text)
         {
             subtitleCanvas.SetPlainText(text);
             RefreshUi();
+            EnsureTopmostOrder();
         }
 
         public void ClearSubtitles()
@@ -1664,6 +1679,7 @@ namespace LotroTtsGui
             toastIsError = isError;
             toastUntilUtc = DateTime.UtcNow.AddSeconds(Math.Max(0.5, durationSec));
             RefreshUi();
+            EnsureTopmostOrder();
         }
 
         public void ToggleSettings()

@@ -24,7 +24,7 @@ namespace LotroTtsGui
     public class MainWindow : Window
     {
         private const int RequiredQuestSchema = 3;
-        public const string AppVersion = "v2.0-rc11";
+        public const string AppVersion = "v2.0-rc12";
 
         private readonly string baseDir;
         private string pythonExe;
@@ -125,6 +125,7 @@ namespace LotroTtsGui
         }
 
         private DatabaseStatusInfo? latestDbStatus = null;
+        private List<string> remoteDataUpdates = new();
         private string currentScanId = "";
         private bool previewReady;
         private VoiceReportContext? lastVoiceReportContext = null;
@@ -243,7 +244,7 @@ namespace LotroTtsGui
                 });
             });
 
-            // Background update check & one-time Qwen3 engine notice after UI is loaded
+            // Background update checks & one-time Qwen3 engine notice after UI is loaded
             this.Loaded += async (s, e) =>
             {
                 if (!dismissedQwen3Notice)
@@ -252,7 +253,9 @@ namespace LotroTtsGui
                     await ShowQwen3NoticeDialogAsync();
                 }
                 await Task.Delay(700);
-                await RunUpdateCheckAsync(silent: true);
+                var appCheck = RunUpdateCheckAsync(silent: true);
+                var dataCheck = RunRemoteDataCheckAsync(silent: true);
+                await Task.WhenAll(appCheck, dataCheck);
             };
         }
 
@@ -811,13 +814,33 @@ namespace LotroTtsGui
                 VerticalAlignment = VerticalAlignment.Center
             };
             ToolTip.SetTip(chkOverlayEnabled, "Displays a borderless always-on-top overlay with karaoke subtitles, NPC portrait, and quest queue (works in Borderless Windowed / Windowed mode).");
-            chkOverlayEnabled.IsCheckedChanged += (s, e) =>
+            chkOverlayEnabled.IsCheckedChanged += async (s, e) =>
             {
-                overlayConfig.Enabled = chkOverlayEnabled.IsChecked ?? true;
+                bool enabled = chkOverlayEnabled.IsChecked ?? true;
+                overlayConfig.Enabled = enabled;
                 if (!isLoadingConfig)
                 {
                     overlayWindow?.RefreshUi();
                     SaveConfig();
+
+                    if (enabled)
+                    {
+                        try
+                        {
+                            await MessageDialog.ShowAsync(
+                                this,
+                                "Subtitle & Queue Overlay",
+                                "Windowed Display Mode Required",
+                                "For the subtitle overlay to stay visible on top of LOTRO, the game must be set to:\n\n" +
+                                "• Full Screen (Windowed)  [Recommended]\n" +
+                                "• or Windowed\n\n" +
+                                "In LOTRO: Options → Graphics → Screen Mode.\n" +
+                                "(Windows blocks desktop overlays in Exclusive Full Screen mode.)",
+                                MessageDialogType.Information
+                            );
+                        }
+                        catch { }
+                    }
                 }
             };
 
@@ -1077,7 +1100,7 @@ namespace LotroTtsGui
 
             btnSetupAi = CreateToolButton(toolsGrid, 0, "Setup TTS (GPU/CPU)", OnSetupAiClicked);
             btnRebuildDb = CreateToolButton(toolsGrid, 2, "Build Quest DB", OnRebuildDbClicked);
-            btnUpdateSources = CreateToolButton(toolsGrid, 4, "Update XMLs & DB", OnUpdateSourcesClicked);
+            btnUpdateSources = CreateToolButton(toolsGrid, 4, "Update Data & DB", OnUpdateSourcesClicked);
             btnInstallPlugin = CreateToolButton(toolsGrid, 6, "Install LOTRO Plugin", OnInstallPluginClicked);
             btnTestSpeech = CreateToolButton(toolsGrid, 8, "Test Voice Output", OnTestSpeechClicked);
             btnPreGenZone = CreateToolButton(toolsGrid, 10, "Pre-Generate Zone", OnPreGenZoneClicked);
@@ -1987,6 +2010,14 @@ namespace LotroTtsGui
                     {
                         if (File.GetLastWriteTimeUtc(f) > dbTime) return true;
                     }
+                    string npcDir = Path.Combine(srcDir, "npc");
+                    if (Directory.Exists(npcDir))
+                    {
+                        foreach (string f in Directory.GetFiles(npcDir, "*.json", SearchOption.TopDirectoryOnly))
+                        {
+                            if (File.GetLastWriteTimeUtc(f) > dbTime) return true;
+                        }
+                    }
                 }
 
                 string voicesDir = Path.Combine(baseDir, "data", "voices");
@@ -2197,12 +2228,45 @@ namespace LotroTtsGui
                 if (logNotice)
                     AppendLog($"[NOTICE] Quest database (built with {builtLabel}) is outdated: {status.Reason} Click 'Build Quest DB' to update.", amberWarn);
             }
+            else if (remoteDataUpdates.Count > 0)
+            {
+                string itemsDesc = string.Join(", ", remoteDataUpdates);
+                lblDbStatus.Text = "Data Update Available";
+                lblDbStatus.Foreground = amberWarn;
+                ToolTip.SetTip(lblDbStatus, $"Built with: {builtLabel} (Schema v{status.SchemaVersion ?? status.RequiredSchemaVersion}){builtAtNote}\nOnline data updates available: {itemsDesc}\nClick 'Update Data & DB' to download only changed JSON/XML files and rebuild lotro.db.");
+            }
             else
             {
                 lblDbStatus.Text = $"Ready ({status.SizeMb} MB | {builtLabel})";
                 lblDbStatus.Foreground = greenOk;
                 ToolTip.SetTip(lblDbStatus, $"Built with: {builtLabel} (Schema v{status.SchemaVersion ?? status.RequiredSchemaVersion}){builtAtNote}\nAll source files match.");
             }
+        }
+
+        private async Task RunRemoteDataCheckAsync(bool silent)
+        {
+            try
+            {
+                var updates = await UpdateChecker.CheckRemoteDataUpdatesAsync(baseDir);
+                await Dispatcher.UIThread.InvokeAsync(() =>
+                {
+                    remoteDataUpdates = updates;
+                    if (latestDbStatus != null)
+                    {
+                        ApplyDatabaseStatusToUi(latestDbStatus, logNotice: false);
+                    }
+                    if (updates.Count > 0)
+                    {
+                        string itemsDesc = string.Join(", ", updates);
+                        AppendLog($"[NOTICE] Online quest/NPC data update available ({itemsDesc}). Click 'Update Data & DB' to download only changed files and rebuild lotro.db.", amberWarn);
+                    }
+                    else if (!silent)
+                    {
+                        AppendLog("[OK] Quest & NPC data sources are up to date.", greenOk);
+                    }
+                });
+            }
+            catch { }
         }
 
         private void RefreshSystemStatus() => RefreshSystemStatus(checkDbAsync: true);
@@ -2451,6 +2515,161 @@ namespace LotroTtsGui
             catch { }
         }
 
+        private enum PreStartAction
+        {
+            Cancel,
+            UpdateAndStart,
+            StartAnyway
+        }
+
+        private async Task<PreStartAction> ShowPreStartBumperAsync(List<string> issues, bool canStartAnyway)
+        {
+            var result = PreStartAction.Cancel;
+
+            var dlg = new Window
+            {
+                Title = "LOTRO-TTS — Components Need Attention",
+                Width = 540,
+                MinWidth = 460,
+                MaxWidth = 620,
+                SizeToContent = SizeToContent.Height,
+                WindowStartupLocation = WindowStartupLocation.CenterOwner,
+                Background = bgDark,
+                CanResize = false
+            };
+
+            try
+            {
+                using var iconStream = Avalonia.Platform.AssetLoader.Open(new Uri("avares://LOTRO-TTS/lotro_tts.ico"));
+                dlg.Icon = new WindowIcon(iconStream);
+            }
+            catch { }
+
+            var root = new Grid
+            {
+                Margin = new Thickness(24, 20, 24, 20),
+                RowDefinitions = new RowDefinitions("Auto,Auto,Auto,Auto")
+            };
+
+            var header = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 10,
+                Margin = new Thickness(0, 0, 0, 10)
+            };
+            header.Children.Add(new TextBlock
+            {
+                Text = "⚠",
+                FontSize = 22,
+                FontWeight = FontWeight.Bold,
+                Foreground = amberWarn,
+                VerticalAlignment = VerticalAlignment.Center
+            });
+            header.Children.Add(new TextBlock
+            {
+                Text = canStartAnyway ? "Updates Recommended Before Starting" : "Setup / Rebuild Required",
+                FontSize = 17,
+                FontWeight = FontWeight.Bold,
+                Foreground = amberWarn,
+                VerticalAlignment = VerticalAlignment.Center
+            });
+            Grid.SetRow(header, 0);
+            root.Children.Add(header);
+
+            var intro = new TextBlock
+            {
+                Text = canStartAnyway
+                    ? "One or more LOTRO-TTS components are missing or outdated:"
+                    : "The following required components must be installed or rebuilt before starting:",
+                FontSize = 13,
+                Foreground = textLight,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 0, 0, 10)
+            };
+            Grid.SetRow(intro, 1);
+            root.Children.Add(intro);
+
+            var listBorder = new Border
+            {
+                Background = bgCard,
+                BorderBrush = borderBrush,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(6),
+                Padding = new Thickness(12, 10),
+                Margin = new Thickness(0, 0, 0, 18)
+            };
+            var listStack = new StackPanel { Spacing = 6 };
+            foreach (string issue in issues)
+            {
+                listStack.Children.Add(new TextBlock
+                {
+                    Text = $"• {issue}",
+                    FontSize = 12.5,
+                    Foreground = textLight,
+                    TextWrapping = TextWrapping.Wrap,
+                    LineHeight = 18
+                });
+            }
+            listBorder.Child = listStack;
+            Grid.SetRow(listBorder, 2);
+            root.Children.Add(listBorder);
+
+            var buttons = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                HorizontalAlignment = HorizontalAlignment.Right,
+                Spacing = 10
+            };
+
+            var btnCancel = new Button
+            {
+                Content = "Cancel",
+                Background = bgCard,
+                Foreground = textMuted,
+                BorderBrush = borderBrush,
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(14, 7),
+                Cursor = new Cursor(StandardCursorType.Hand)
+            };
+            btnCancel.Click += (s, e) => { result = PreStartAction.Cancel; dlg.Close(); };
+            buttons.Children.Add(btnCancel);
+
+            if (canStartAnyway)
+            {
+                var btnSkip = new Button
+                {
+                    Content = "Start Anyway",
+                    Background = bgCard,
+                    Foreground = textLight,
+                    BorderBrush = borderBrush,
+                    BorderThickness = new Thickness(1),
+                    Padding = new Thickness(14, 7),
+                    Cursor = new Cursor(StandardCursorType.Hand)
+                };
+                btnSkip.Click += (s, e) => { result = PreStartAction.StartAnyway; dlg.Close(); };
+                buttons.Children.Add(btnSkip);
+            }
+
+            var btnUpdate = new Button
+            {
+                Content = canStartAnyway ? "Update & Start" : "Setup / Fix & Start",
+                Background = goldAccent,
+                Foreground = new SolidColorBrush(Color.FromRgb(20, 22, 28)),
+                FontWeight = FontWeight.Bold,
+                Padding = new Thickness(16, 7),
+                Cursor = new Cursor(StandardCursorType.Hand)
+            };
+            btnUpdate.Click += (s, e) => { result = PreStartAction.UpdateAndStart; dlg.Close(); };
+            buttons.Children.Add(btnUpdate);
+
+            Grid.SetRow(buttons, 3);
+            root.Children.Add(buttons);
+
+            dlg.Content = root;
+            await dlg.ShowDialog(this);
+            return result;
+        }
+
         private async void OnStartStopClicked(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
         {
             if (isServiceRunning)
@@ -2467,28 +2686,117 @@ namespace LotroTtsGui
 
             SaveConfig();
 
-            if (!IsPluginInstalled() || IsPluginUpdateAvailable())
+            bool aiReady = IsAiEnvironmentReady();
+            bool ffmpegReady = aiReady && IsFfmpegAvailable();
+            bool pluginInstalled = IsPluginInstalled();
+            bool pluginOutdated = pluginInstalled && IsPluginUpdateAvailable();
+
+            string dbFile = Path.Combine(baseDir, "data", "lotro.db");
+            var currentDbStatus = await Task.Run(() => QueryDatabaseStatus(dbFile));
+            ApplyDatabaseStatusToUi(currentDbStatus, logNotice: false);
+
+            bool dbMissingOrBroken = !IsDatabaseReady() || currentDbStatus.NeedsRebuild;
+            bool dbOutdated = !dbMissingOrBroken && currentDbStatus.UpdateRecommended;
+            bool hasRemoteDataUpdates = remoteDataUpdates.Count > 0;
+
+            bool needsSetup = !aiReady || !ffmpegReady;
+            bool needsDb = dbMissingOrBroken || dbOutdated || hasRemoteDataUpdates;
+            bool needsPlugin = !pluginInstalled || pluginOutdated;
+
+            if (needsSetup || needsDb || needsPlugin)
             {
-                InstallLuaPluginSilent();
-            }
+                var issues = new List<string>();
+                if (!aiReady)
+                {
+                    string incompleteMarker = Path.Combine(baseDir, "python", ".setup_incomplete");
+                    issues.Add(File.Exists(incompleteMarker)
+                        ? "TTS Environment: Previous setup was incomplete or failed."
+                        : "TTS Environment: Not installed yet.");
+                }
+                else if (!ffmpegReady)
+                {
+                    issues.Add("TTS Environment: Portable FFmpeg is missing (re-running Setup TTS will install it).");
+                }
 
-            if (!IsAiEnvironmentReady())
-            {
-                string curEng = GetSelectedCode(cmbTtsEngine, "omnivoice");
-                string curMod = GetSelectedCode(cmbQwenModel, "0.6b");
-                var dlg = new SetupAiDialog(curEng, curMod);
-                await dlg.ShowDialog(this);
-                if (string.IsNullOrEmpty(dlg.SelectedMode)) return;
+                if (dbMissingOrBroken)
+                {
+                    string dbReason = !string.IsNullOrWhiteSpace(currentDbStatus.Reason)
+                        ? currentDbStatus.Reason
+                        : "Quest database is missing or requires a rebuild.";
+                    issues.Add($"Quest Database: {dbReason}");
+                }
+                else if (dbOutdated)
+                {
+                    string builtLabel = string.IsNullOrWhiteSpace(currentDbStatus.BuiltAppVersion)
+                        ? "older version"
+                        : currentDbStatus.BuiltAppVersion;
+                    string dbReason = !string.IsNullOrWhiteSpace(currentDbStatus.Reason)
+                        ? currentDbStatus.Reason
+                        : $"Built with {builtLabel} — newer quest/NPC data is available.";
+                    issues.Add($"Quest Database: Outdated ({dbReason})");
+                }
 
-                SelectByPrefix(cmbTtsEngine, dlg.SelectedEngine);
-                SelectByPrefix(cmbQwenModel, dlg.SelectedModel);
-                bool isQwenSel = dlg.SelectedEngine == "qwen3";
-                if (pnlQwenModel != null) pnlQwenModel.IsVisible = isQwenSel;
-                UpdateComputeModeItems(isQwenSel);
-                SaveConfig();
+                if (hasRemoteDataUpdates)
+                {
+                    issues.Add($"Online Data Sources: Updates available ({string.Join(", ", remoteDataUpdates)}) — downloads only changed JSON/XML files & rebuilds DB.");
+                }
 
-                RunSequentialTasksAndStartService(dlg.SelectedEngine, dlg.SelectedModel, dlg.SelectedMode, !IsDatabaseReady() || latestDbStatus?.NeedsRebuild == true);
-                return;
+                if (!pluginInstalled)
+                {
+                    issues.Add("LOTRO Lua Plugin: Not installed yet.");
+                }
+                else if (pluginOutdated)
+                {
+                    issues.Add("LOTRO Lua Plugin: Update available (if LOTRO is already running, reload via /plugins refresh, /zusatzmodule aktualisieren, or /extensions rafraîchir).");
+                }
+
+                bool canStartAnyway = aiReady && !dbMissingOrBroken && File.Exists(pythonExe);
+                var choice = await ShowPreStartBumperAsync(issues, canStartAnyway);
+                if (choice == PreStartAction.Cancel)
+                    return;
+
+                if (choice == PreStartAction.UpdateAndStart)
+                {
+                    if (needsPlugin)
+                    {
+                        InstallLuaPluginSilent();
+                        if (pluginOutdated)
+                        {
+                            AppendLog("[NOTICE] LOTRO Plugin updated — if LOTRO is already running, run /plugins refresh (EN), /zusatzmodule aktualisieren (DE), or /extensions rafraîchir (FR).", amberWarn);
+                        }
+                    }
+
+                    if (needsSetup)
+                    {
+                        string curEng = GetSelectedCode(cmbTtsEngine, "omnivoice");
+                        string curMod = GetSelectedCode(cmbQwenModel, "0.6b");
+                        var dlg = new SetupAiDialog(curEng, curMod);
+                        await dlg.ShowDialog(this);
+                        if (string.IsNullOrEmpty(dlg.SelectedMode)) return;
+
+                        SelectByPrefix(cmbTtsEngine, dlg.SelectedEngine);
+                        SelectByPrefix(cmbQwenModel, dlg.SelectedModel);
+                        bool isQwenSel = dlg.SelectedEngine == "qwen3";
+                        if (pnlQwenModel != null) pnlQwenModel.IsVisible = isQwenSel;
+                        UpdateComputeModeItems(isQwenSel);
+                        SaveConfig();
+
+                        RunSequentialTasksAndStartService(dlg.SelectedEngine, dlg.SelectedModel, dlg.SelectedMode, needsDb, updateSources: hasRemoteDataUpdates);
+                        return;
+                    }
+
+                    if (!File.Exists(pythonExe))
+                    {
+                        AppendLog($"[ERROR] Python was not found at: {pythonExe}", redStop);
+                        return;
+                    }
+
+                    if (needsDb)
+                    {
+                        RunSequentialTasksAndStartService(null, null, null, true, updateSources: hasRemoteDataUpdates);
+                        return;
+                    }
+                }
             }
 
             if (!File.Exists(pythonExe))
@@ -2497,20 +2805,10 @@ namespace LotroTtsGui
                 return;
             }
 
-            string dbFile = Path.Combine(baseDir, "data", "lotro.db");
-            var currentDbStatus = await Task.Run(() => QueryDatabaseStatus(dbFile));
-            ApplyDatabaseStatusToUi(currentDbStatus, logNotice: false);
-
-            if (!IsDatabaseReady() || currentDbStatus.NeedsRebuild)
-            {
-                RunSequentialTasksAndStartService(null, null, null, true);
-                return;
-            }
-
             StartTtsServiceProcess();
         }
 
-        private void RunSequentialTasksAndStartService(string? setupEngine, string? setupModel, string? setupMode, bool buildDb)
+        private void RunSequentialTasksAndStartService(string? setupEngine, string? setupModel, string? setupMode, bool buildDb, bool updateSources = false)
         {
             isTaskRunning = true;
             SetButtonsEnabled(false);
@@ -2550,7 +2848,22 @@ namespace LotroTtsGui
                         }
                     }
 
-                    if (buildDb || !IsDatabaseReady())
+                    if (updateSources)
+                    {
+                        AppendLog("\n>>> Updating Quest & NPC Data Sources + Rebuilding DB...", goldAccent);
+                        int code = RunPythonBlocking($"-u \"scripts/update_sources.py\" --generate-db --app-version \"{AppVersion}\"");
+                        if (code == 0)
+                        {
+                            Dispatcher.UIThread.Post(() => remoteDataUpdates = new List<string>());
+                        }
+                        RefreshSystemStatus();
+                        if (code != 0)
+                        {
+                            AppendLog($"[ERROR] Source data update exited with code {code}", redStop);
+                            return;
+                        }
+                    }
+                    else if (buildDb || !IsDatabaseReady())
                     {
                         AppendLog("\n>>> Building SQLite Quest Database (data/lotro.db)...", goldAccent);
                         int code = RunPythonBlocking($"-u \"scripts/generate_db.py\" --app-version \"{AppVersion}\"");
@@ -3389,7 +3702,7 @@ namespace LotroTtsGui
             catch { }
         }
 
-        private void RunBackgroundToolTask(string title, string pythonArgs)
+        private void RunBackgroundToolTask(string title, string pythonArgs, Action? onSuccess = null)
         {
             if (isServiceRunning || isTaskRunning) return;
             isTaskRunning = true;
@@ -3418,9 +3731,14 @@ namespace LotroTtsGui
                 Dispatcher.UIThread.Post(() =>
                 {
                     if (code == 0)
+                    {
+                        onSuccess?.Invoke();
                         AppendLog($"[OK] {title} completed successfully!", greenOk);
+                    }
                     else
+                    {
                         AppendLog($"[ERROR] {title} exited with code {code}", redStop);
+                    }
 
                     RefreshSystemStatus();
                     isTaskRunning = false;
@@ -3506,7 +3824,11 @@ namespace LotroTtsGui
 
         private void OnUpdateSourcesClicked(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
         {
-            RunBackgroundToolTask("Updating Quest & NPC XML Sources + Rebuilding DB", "-u \"scripts/update_sources.py\" --generate-db");
+            RunBackgroundToolTask(
+                "Updating Quest & NPC Data Sources + Rebuilding DB",
+                $"-u \"scripts/update_sources.py\" --generate-db --app-version \"{AppVersion}\"",
+                onSuccess: () => remoteDataUpdates = new List<string>()
+            );
         }
 
         private void OnInstallPluginClicked(object? sender, Avalonia.Interactivity.RoutedEventArgs e)

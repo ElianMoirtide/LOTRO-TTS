@@ -412,7 +412,8 @@
     "url": "https://lotro-wiki.com/wiki/Aerhant"
   },
   "Aerin": {
-    "race": "Race of man",
+    "race": "Man",
+    "gender": "FEMALE",
     "url": "https://lotro-wiki.com/wiki/Aerin"
   },
   "Aerlinn": {
@@ -6753,6 +6754,7 @@
   },
   "Cúvroval": {
     "race": "Elf",
+    "gender": "FEMALE",
     "url": "https://lotro-wiki.com/wiki/C%C3%BAvroval"
   },
   "DELETE ME!": {
@@ -8509,6 +8511,7 @@
   },
   "Dís": {
     "race": "Dwarf",
+    "gender": "FEMALE",
     "url": "https://lotro-wiki.com/wiki/D%C3%ADs"
   },
   "Dóbrokh": {
@@ -12121,6 +12124,7 @@
   },
   "Gimli": {
     "race": "Dwarf",
+    "gender": "MALE",
     "url": "https://lotro-wiki.com/wiki/Gimli"
   },
   "Ginny Needler": {
@@ -16145,6 +16149,7 @@
   },
   "Inhild": {
     "race": "Man",
+    "gender": "FEMALE",
     "url": "https://lotro-wiki.com/wiki/Inhild"
   },
   "Inir": {
@@ -16653,6 +16658,7 @@
   },
   "Ivorel": {
     "race": "Elf",
+    "gender": "FEMALE",
     "url": "https://lotro-wiki.com/wiki/Ivorel"
   },
   "Ivoreth": {
@@ -16785,7 +16791,7 @@
   },
   "Jatsakór": {
     "race": "Man",
-    "url": "API"
+    "url": "https://lotro-wiki.com/wiki/Jatsak%C3%B3ri"
   },
   "Javatar": {
     "race": "Object",
@@ -18873,6 +18879,7 @@
   },
   "Lomdognir": {
     "race": "Elf",
+    "gender": "MALE",
     "url": "https://lotro-wiki.com/wiki/Lomdognir"
   },
   "Lomguil": {
@@ -20481,6 +20488,7 @@
   },
   "Meldis": {
     "race": "Man",
+    "gender": "FEMALE",
     "url": "https://lotro-wiki.com/wiki/Meldis"
   },
   "Meleri": {
@@ -20557,6 +20565,7 @@
   },
   "Melril": {
     "race": "Man",
+    "gender": "FEMALE",
     "url": "https://lotro-wiki.com/wiki/Melril"
   },
   "Melthend": {
@@ -21957,6 +21966,7 @@
   },
   "Naremil": {
     "race": "Man",
+    "gender": "FEMALE",
     "url": "https://lotro-wiki.com/wiki/Naremil"
   },
   "Narfi": {
@@ -33020,7 +33030,8 @@
     "url": "https://lotro-wiki.com/wiki/Winmar"
   },
   "Winsig": {
-    "race": "Race of man",
+    "race": "Man",
+    "gender": "FEMALE",
     "url": "https://lotro-wiki.com/wiki/Winsig"
   },
   "Winston Goodnough": {
@@ -34217,7 +34228,7 @@
   },
   "Khashkhilar": {
     "race": "Man",
-    "url": "API"
+    "url": "https://lotro-wiki.com/wiki/Khashkhilar"
   },
   "Khushba": {
     "race": "Man",
@@ -34374,5 +34385,55 @@
   "Zapharo": {
     "race": "Man",
     "url": "API"
+  },
+  "Brombard Foxtail": {
+    "race": "Hobbit",
+    "gender": "MALE",
+    "url": "https://lotro-wiki.com/wiki/Keeper_Brombard_Foxtail"
+  },
+  "Dai": {
+    "race": "Man",
+    "gender": "MALE",
+    "url": "https://lotro-wiki.com/wiki/Dai"
+  },
+  "Dav Goldbutton": {
+    "race": "Man",
+    "gender": "MALE",
+    "url": "https://lotro-wiki.com/wiki/Dav_Goldbutton"
+  },
+  "Dúrnanc Gloom-grip": {
+    "race": "Other",
+    "gender": "FEMALE",
+    "url": "https://lotro-wiki.com/wiki/Quest%3AInstance%3A_Fangs_in_the_Dark"
+  },
+  "Falinda Gawkes": {
+    "race": "Hobbit",
+    "gender": "FEMALE",
+    "url": "https://lotro-wiki.com/wiki/Falinda_Gawkes"
+  },
+  "Hulun": {
+    "race": "Man",
+    "gender": "MALE",
+    "url": "https://lotro-wiki.com/wiki/Hulun"
+  },
+  "Paladin Took II": {
+    "race": "Hobbit",
+    "gender": "MALE",
+    "url": "https://lotro-wiki.com/wiki/Thain_Paladin_Took_II"
+  },
+  "Tom Cotton": {
+    "race": "Hobbit",
+    "gender": "MALE",
+    "url": "https://lotro-wiki.com/wiki/Tom_Cotton"
+  },
+  "Mazog": {
+    "race": "Orc",
+    "gender": "MALE",
+    "url": "https://lotro-wiki.com/wiki/Mazog"
+  },
+  "Malendol": {
+    "race": "Elf",
+    "gender": "MALE",
+    "url": "https://lotro-wiki.com/wiki/Malendol"
   }
 }

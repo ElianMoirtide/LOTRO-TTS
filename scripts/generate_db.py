@@ -24,7 +24,7 @@ from pathlib import Path
 
 # Bump whenever database schema or voice assignment semantics break compatibility with older DB builds
 DB_SCHEMA_VERSION = 3
-DEFAULT_APP_VERSION = "v2.0-rc11"
+DEFAULT_APP_VERSION = "v2.0-rc12"
 
 # Add scripts directory to sys.path for embedded Python
 scripts_dir = Path(__file__).resolve().parent
@@ -672,9 +672,10 @@ def _build_database(conn, src_dir, output_db, app_version):
                 name_de = npc_localized_names["de"].get(nid)
                 name_fr = npc_localized_names["fr"].get(nid)
                 name_es = npc_localized_names["es"].get(nid)
-                gender = elem.attrib.get("gender")
                 clean_name = name_en.strip("'\"` \t\r\n") if name_en else ""
                 race_info = (cached_races.get(clean_name) or cached_races.get(name_en) or {}) if name_en else {}
+                # Verified gender overrides in npc_races.json take precedence over noisy NPC.xml defaults
+                gender = race_info.get("gender") or elem.attrib.get("gender")
                 race = elem.attrib.get("race") or race_info.get("race")
                 url = elem.attrib.get("url") or race_info.get("url")
 
@@ -990,7 +991,7 @@ def _build_database(conn, src_dir, output_db, app_version):
             custom = next((custom_overrides[k] for name in (str(nid), name_en, clean_name, *names)
                            if name for k in (name, name.lower()) if k in custom_overrides), {})
             race = custom.get("race") or race_info.get("race")
-            gender = custom.get("gender")
+            gender = custom.get("gender") or race_info.get("gender")
             voice_id = custom.get("voice_id") or get_deterministic_voice_id(
                 nid, gender, race, voice_pools, default_narrator, name_en=name_en)
             npcs_dict[nid] = (nid, name_en, *names, gender, race,

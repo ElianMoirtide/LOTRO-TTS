@@ -498,6 +498,8 @@ class LotroPipelineService:
 
         self.last_log_pos = 0
         self.log_identity = None
+        self.last_detected_client_lang = self.game_lang.upper()
+        self.live_plugin_target = ""
         self._plugin_player_info: Optional[PlayerInfo] = None
         self._fallback_player_info: PlayerInfo = self._load_fallback_player_info(base_dir / "config.json")
         self.player_info = self._fallback_player_info
@@ -509,7 +511,9 @@ class LotroPipelineService:
                     if not raw_line.endswith(b"\n"):
                         break
                     self.last_log_pos += len(raw_line)
-                    self._consume_player_info(raw_line.decode("utf-8", errors="replace").strip())
+                    decoded = raw_line.decode("utf-8", errors="replace").strip()
+                    if not self._consume_player_info(decoded):
+                        self._consume_plugin_target(decoded)
         except FileNotFoundError:
             pass
         self._sync_effective_player_info()
@@ -520,8 +524,6 @@ class LotroPipelineService:
                 f"({self.player_info.race or '-'} / {self.player_info.gender or '-'} / {self.player_info.player_class or '-'})"
             )
 
-        self.last_detected_client_lang = self.game_lang.upper()
-        self.last_detected_target = ""
         self._is_scanning = False
         self._is_speaking = False
         self._trigger_gen = 0
@@ -1980,7 +1982,9 @@ class LotroPipelineService:
         active_tts_lang = self.tts_lang
         explicit_target = bool(target_name and target_name.strip())
         if not explicit_target:
-            target_name = self.last_detected_target or ""
+            # Use live target synced by the Lua plugin's TargetChanged hook (empty when untargeted or plugin inactive);
+            # never reuse a stale target from an older button click.
+            target_name = self.live_plugin_target or ""
 
         # Stage 1: Grab raw frame immediately so closing the quest window right after trigger never breaks OCR
         with self._capture_lock:
@@ -2343,6 +2347,12 @@ class LotroPipelineService:
         except Exception as e:
             logger.warning(f"Could not start global mouse listener: {e}")
 
+    def _consume_plugin_target(self, line: str) -> bool:
+        if not line.startswith("TTS:TARGET|"):
+            return False
+        self.live_plugin_target = line.split("|", 1)[1].strip()
+        return True
+
     def _consume_player_info(self, line: str) -> bool:
         if not line.startswith("TTS:INFO|"):
             return False
@@ -2587,7 +2597,7 @@ class LotroPipelineService:
                             for raw_line in new_lines:
                                 self.last_log_pos += len(raw_line) + 1
                                 line = raw_line.decode("utf-8", errors="replace").strip()
-                                if self._consume_player_info(line):
+                                if self._consume_player_info(line) or self._consume_plugin_target(line):
                                     continue
                                 if line.startswith("TTS|"):
                                     parts = line.split("|")
@@ -2595,7 +2605,6 @@ class LotroPipelineService:
                                         lang_code = parts[1].strip()
                                         target_name = parts[2].strip()
                                         self.last_detected_client_lang = lang_code
-                                        self.last_detected_target = target_name
                                         threading.Thread(
                                             target=self.handle_trigger, args=(lang_code, target_name, self.player_info), daemon=True
                                         ).start()
@@ -2759,7 +2768,7 @@ def load_or_prompt_config(base_dir: Path, force_prompt: bool = False) -> tuple[s
 
     # Save atomically to config.json so an empty 0 KB file can never be left behind
     try:
-        payload = json.dumps({"version": "v2.0-rc11", "game_lang": game_lang, "tts_lang": tts_lang}, indent=2) + "\n"
+        payload = json.dumps({"version": "v2.0-rc12", "game_lang": game_lang, "tts_lang": tts_lang}, indent=2) + "\n"
         tmp_file = config_file.with_suffix(".json.tmp")
         tmp_file.write_text(payload, encoding="utf-8")
         os.replace(str(tmp_file), str(config_file))

@@ -742,9 +742,21 @@ class LotroScreenReader:
                         short_crop=end < cy2,
                     )
                     if res.get("final_text") and (res.get("title") or "").strip() and res.get("db_text"):
-                        res.pop("_title_strip", None)
-                        print(f"[LotroScreenReader] Fast-path cropped dialog scan: '{res['title']}' ({lang.upper()})")
-                        return res
+                        # Verify that the cropped fast-path actually saw matching dialogue body text.
+                        # If the user moved the quest window (e.g., sideways), a stale crop can still
+                        # catch the title bar + right-side rewards while missing the left dialogue column,
+                        # causing _match_title_in_db_with_npc to fall back to the wrong quest stage.
+                        ocr_dialog = (res.get("dialog_text") or "").strip()
+                        db_match_score = self._score_dialogue_match(ocr_dialog, res["db_text"]) if ocr_dialog else 0.0
+                        if db_match_score >= 0.35:
+                            res.pop("_title_strip", None)
+                            print(f"[LotroScreenReader] Fast-path cropped dialog scan: '{res['title']}' ({lang.upper()})")
+                            return res
+                        print(
+                            f"[LotroScreenReader] Fast-path dialogue unverified "
+                            f"(score={db_match_score:.2f}, title='{res.get('title')}') -> invalidating stale window cache."
+                        )
+                        break
                     if res.get("_stale"):
                         break
 
@@ -762,9 +774,13 @@ class LotroScreenReader:
             player_info=player_info,
         )
         if res.get("final_text") and res.get("window_box") and res.get("db_text"):
-            self.cached_window_box = res["window_box"]
-            self.cached_title_strip = res.pop("_title_strip")
-            print(f"[LotroScreenReader] Cached dialog window geometry: {self.cached_window_box}")
+            ocr_dialog = (res.get("dialog_text") or "").strip()
+            if ocr_dialog and self._score_dialogue_match(ocr_dialog, res["db_text"]) >= 0.35:
+                self.cached_window_box = res["window_box"]
+                self.cached_title_strip = res.pop("_title_strip")
+                print(f"[LotroScreenReader] Cached dialog window geometry: {self.cached_window_box}")
+            else:
+                res.pop("_title_strip", None)
         else:
             res.pop("_title_strip", None)
         return res

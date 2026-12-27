@@ -1722,26 +1722,6 @@
     "audio_file": "en/elf_male/elf_male_9.ogg"
   },
   {
-    "voice_id": "elf_male_10",
-    "category": "elf_male",
-    "gender": "male",
-    "race": "elf",
-    "npc_id": 1879181411,
-    "npc_name": "Pethelen",
-    "speaker_cluster_id": "actor_0558",
-    "verified_npc_ids": [
-      1879048401,
-      1879181411
-    ],
-    "verified_npc_names": [
-      "Pethelen",
-      "Elrohir"
-    ],
-    "original_file": "0A02A31F.ogg",
-    "text": "It was not enough, or come vain.",
-    "audio_file": "en/elf_male/elf_male_10.ogg"
-  },
-  {
     "voice_id": "elf_male_11",
     "category": "elf_male",
     "gender": "male",

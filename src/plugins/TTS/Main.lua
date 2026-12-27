@@ -317,14 +317,24 @@ local function RemoveCallback(object, event, callback)
     end
 end
 
+local lastLoggedTarget = nil;
+
 local function RefreshButtonVisibility()
     local hasTarget = false;
+    local targetName = "";
     if localPlayer ~= nil then
         local target = localPlayer:GetTarget();
-        hasTarget = (target ~= nil);
+        if target ~= nil then
+            hasTarget = true;
+            targetName = target:GetName() or "";
+        end
     end
     if _G.TTS.button:IsVisible() ~= hasTarget then
         _G.TTS.button:SetVisible(hasTarget);
+    end
+    if targetName ~= lastLoggedTarget then
+        lastLoggedTarget = targetName;
+        Turbine.Engine.ScriptLog("TTS:TARGET|" .. targetName);
     end
 end
 

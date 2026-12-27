@@ -1396,6 +1396,7 @@ class LotroSpeaker:
         self.indices = {}
         self.by_voice_id = {}
         self.by_npc_name = {}
+        self.by_primary_npc_name = {}
         for lang in ["de", "en", "fr"]:
             idx_file = self.voices_dir / lang / "voice_index.json"
             if idx_file.exists():
@@ -1409,20 +1410,24 @@ class LotroSpeaker:
                 self.indices[lang] = items
                 self.by_voice_id[lang] = {it["voice_id"]: it for it in items}
                 name_map = {}
+                primary_name_map = {}
                 for it in items:
                     if it.get("npc_name"):
                         k = _norm_npc_key(it["npc_name"])
                         if k:
                             name_map[k] = it
+                            primary_name_map[k] = it
                     for nname in it.get("verified_npc_names", []):
                         k = _norm_npc_key(nname)
                         if k and k not in name_map:
                             name_map[k] = it
                 self.by_npc_name[lang] = name_map
+                self.by_primary_npc_name[lang] = primary_name_map
             else:
                 self.indices[lang] = []
                 self.by_voice_id[lang] = {}
                 self.by_npc_name[lang] = {}
+                self.by_primary_npc_name[lang] = {}
 
         # Custom NPC overrides (src/npc/npc_races_custom.json)
         self.custom_races_path = self.base_dir / "src" / "npc" / "npc_races_custom.json"
@@ -1652,6 +1657,33 @@ class LotroSpeaker:
             print(f"[WARN] Could not parse custom NPC overrides from {self.custom_races_path}: {e}")
             return self._custom_races_cache
 
+    def _get_known_npc_races(self) -> dict:
+        """Lazy-loads src/npc/npc_races.json once for instanced/mob NPCs missing from NPC.xml."""
+        cached = getattr(self, "_known_races_cache", None)
+        if cached is not None:
+            return cached
+        parsed = {}
+        races_path = self.base_dir / "src" / "npc" / "npc_races.json"
+        if races_path.exists():
+            try:
+                with open(races_path, "r", encoding="utf-8") as f:
+                    rdata = json.load(f)
+                for k, v in rdata.items():
+                    if not isinstance(v, dict) or str(k).startswith("_"):
+                        continue
+                    if not v.get("race") and not v.get("gender"):
+                        continue
+                    clean_k = str(k).strip().strip("'\"`")
+                    norm_k = _norm_npc_key(clean_k)
+                    parsed[clean_k] = v
+                    parsed[clean_k.lower()] = v
+                    if norm_k:
+                        parsed[norm_k] = v
+            except Exception as e:
+                print(f"[WARN] Could not load fallback NPC races from {races_path}: {e}")
+        self._known_races_cache = parsed
+        return parsed
+
     @staticmethod
     def _map_race_gender_to_category(race: str | None, gender: str | None) -> tuple[str, str]:
         """Maps canonical or raw race & gender strings to TTS category and gender."""
@@ -1732,7 +1764,8 @@ class LotroSpeaker:
             race = custom.get("race") if (custom and custom.get("race")) else db_race
             gender = custom.get("gender") if (custom and custom.get("gender")) else db_gender
 
-            if custom and custom.get("voice_id"):
+            is_custom_voice = bool(custom and custom.get("voice_id"))
+            if is_custom_voice:
                 voice_id = custom["voice_id"]
             elif custom and (custom.get("race") or custom.get("gender")):
                 voice_id = None
@@ -1750,6 +1783,7 @@ class LotroSpeaker:
                 "category": category,
                 "gender": g,
                 "voice_id": voice_id,
+                "is_custom_voice": is_custom_voice,
             }
 
         if custom:
@@ -1767,6 +1801,7 @@ class LotroSpeaker:
                 "category": category,
                 "gender": g,
                 "voice_id": voice_id,
+                "is_custom_voice": bool(voice_id),
             }
 
         # Diacritic-insensitive fallback via pre-indexed verified NPC names (e.g. 'Gloin' -> 'Glóin', 'Eowyn' -> 'Éowyn')
@@ -1784,6 +1819,27 @@ class LotroSpeaker:
                         "voice_id": it["voice_id"],
                     }
 
+        # Fallback via src/npc/npc_races.json for instanced/mob NPCs omitted from NPC.xml (e.g. Mazog, Malendol)
+        known_races = self._get_known_npc_races()
+        race_entry = (
+            known_races.get(raw_key)
+            or known_races.get(raw_key.lower())
+            or (norm_key and known_races.get(norm_key))
+        )
+        if race_entry and (race_entry.get("race") or race_entry.get("gender")):
+            race = race_entry.get("race")
+            gender = race_entry.get("gender")
+            category, g = self._map_race_gender_to_category(race, gender)
+            return {
+                "npc_id": None,
+                "name": raw_key,
+                "db_race": race or "",
+                "db_gender": gender or g,
+                "category": category,
+                "gender": g,
+                "voice_id": None,
+            }
+
         return {
             "npc_id": None,
             "name": raw_key,
@@ -1799,7 +1855,7 @@ class LotroSpeaker:
         info = self._resolve_npc_details(npc_name_or_id)
         return info["name"], info["category"], info["gender"], info["voice_id"]
 
-    def select_voice_template(self, category, lang="de", seed_key=None, preferred_voice_id=None):
+    def select_voice_template(self, category, lang="de", seed_key=None, preferred_voice_id=None, is_custom_voice=False):
         """Selects reference audio and sidecar transcript for cloning (prioritizing 1:1 NPC voice when available)."""
         # For languages without authentic LOTRO audio samples (e.g. Spanish 'es', Italian 'it', Dutch 'nl'),
         # use the authentic English reference audio pool for cross-lingual zero-shot cloning.
@@ -1807,6 +1863,7 @@ class LotroSpeaker:
         lang_items = self.indices.get(ref_lang, [])
         voice_map = self.by_voice_id.get(ref_lang, {})
         npc_map = self.by_npc_name.get(ref_lang, {})
+        primary_npc_map = self.by_primary_npc_name.get(ref_lang, {})
 
         # 1. Fixed narrator voice for inanimate objects & untargeted narrator texts
         # In French, man_male_15 (Athelward: "Bienvenue à Cléving, ami venu de loin.") is used
@@ -1816,6 +1873,26 @@ class LotroSpeaker:
                 preferred_voice_id = "man_male_15"
             else:
                 preferred_voice_id = "man_male_1"
+
+        # 1b. Language-accurate primary NPC voice resolution:
+        # lotro.db stores a single voice_id assigned from de/voice_index.json, where iconic NPCs
+        # can have different numeric IDs across languages (e.g. Gimli is dwarf_male_25 in DE,
+        # but dwarf_male_28 in EN/FR while EN dwarf_male_25 is Spalvi Stout-heart) or later-expansion
+        # NPC IDs may point to another dwarf cluster. Unless overridden by user custom config or
+        # Narrator Mode, always resolve named primary NPCs to their own primary voice in ref_lang.
+        if not is_custom_voice and category != "narrator" and seed_key:
+            norm_seed = _norm_npc_key(seed_key)
+            primary_cand = primary_npc_map.get(norm_seed)
+            if primary_cand and primary_cand.get("category") == category:
+                pref_entry = voice_map.get(preferred_voice_id) if preferred_voice_id else None
+                pref_matches_primary = bool(
+                    pref_entry and _norm_npc_key(pref_entry.get("npc_name", "")) == norm_seed
+                )
+                if not pref_matches_primary:
+                    cand_path = self.voices_dir / primary_cand["audio_file"]
+                    if cand_path.exists():
+                        c_lang = "en" if primary_cand.get("is_native_french") is False else ref_lang
+                        return primary_cand["voice_id"], cand_path, primary_cand["text"], c_lang
 
         # 2. Direct voice_id match from lotro.db (verified voice actor or deterministic category voice)
         if preferred_voice_id and preferred_voice_id in voice_map:
@@ -2658,8 +2735,10 @@ class LotroSpeaker:
             category = npc_details["category"]
             preferred_voice_id = npc_details["voice_id"]
 
+        is_custom_voice = bool(use_narrator_mode or (npc_details and npc_details.get("is_custom_voice")))
         voice_id, ref_audio, ref_text, ref_lang = self.select_voice_template(
-            category, lang=lang, seed_key=npc_name, preferred_voice_id=preferred_voice_id
+            category, lang=lang, seed_key=npc_name, preferred_voice_id=preferred_voice_id,
+            is_custom_voice=is_custom_voice
         )
 
         # Mixed narration: detect on clean display_text so display & TTS chunks always stay 1:1 aligned

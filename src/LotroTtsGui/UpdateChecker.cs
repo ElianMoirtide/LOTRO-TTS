@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
+using System.Net;
 using System.Net.Http;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -243,6 +245,138 @@ namespace LotroTtsGui
             var semA = ParsedSemVer.Parse(vA);
             var semB = ParsedSemVer.Parse(vB);
             return semA.CompareTo(semB);
+        }
+
+        private static long GetLfNormalizedFileSize(string filePath)
+        {
+            long crlfCount = 0;
+            long total = 0;
+            byte[] buf = new byte[65536];
+            byte prev = 0;
+            using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            int n;
+            while ((n = fs.Read(buf, 0, buf.Length)) > 0)
+            {
+                total += n;
+                for (int i = 0; i < n; i++)
+                {
+                    if (prev == (byte)'\r' && buf[i] == (byte)'\n')
+                        crlfCount++;
+                    prev = buf[i];
+                }
+            }
+            return total - crlfCount;
+        }
+
+        public static async Task<List<string>> CheckRemoteDataUpdatesAsync(string baseDir)
+        {
+            var outdated = new List<string>();
+            try
+            {
+                var etags = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                string etagPath = Path.Combine(baseDir, "src", ".etags.json");
+                if (File.Exists(etagPath))
+                {
+                    try
+                    {
+                        using var doc = JsonDocument.Parse(File.ReadAllText(etagPath));
+                        if (doc.RootElement.ValueKind == JsonValueKind.Object)
+                        {
+                            foreach (var prop in doc.RootElement.EnumerateObject())
+                            {
+                                string? val = prop.Value.GetString();
+                                if (!string.IsNullOrWhiteSpace(val))
+                                {
+                                    etags[prop.Name] = val;
+                                    etags[prop.Name.Replace('\\', '/')] = val;
+                                }
+                            }
+                        }
+                    }
+                    catch { }
+                }
+
+                var targets = new (string Label, string LocalPath, string EtagKey, string Url)[]
+                {
+                    ("NPC metadata", Path.Combine(baseDir, "src", "npc", "npc_races.json"), "npc/npc_races.json",
+                        "https://raw.githubusercontent.com/ElianMoirtide/LOTRO-TTS/main/src/npc/npc_races.json"),
+                    ("Pronunciation dict", Path.Combine(baseDir, "data", "pronunciation.json"), "data/pronunciation.json",
+                        "https://raw.githubusercontent.com/ElianMoirtide/LOTRO-TTS/main/data/pronunciation.json"),
+                    ("NPC XML", Path.Combine(baseDir, "src", "npc", "npc.xml"), "npc/npc.xml",
+                        "https://github.com/LotroCompanion/lotro-data/raw/refs/heads/master/lore/NPCs.xml"),
+                    ("Quest XML", Path.Combine(baseDir, "src", "quests", "quests.xml"), "quests/quests.xml",
+                        "https://github.com/LotroCompanion/lotro-data/raw/refs/heads/master/lore/quests.xml"),
+                };
+
+                using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(6) };
+                client.DefaultRequestHeaders.Add("User-Agent", "LOTRO-TTS-Updater");
+
+                var tasks = new Task<string?>[targets.Length];
+                for (int i = 0; i < targets.Length; i++)
+                {
+                    var t = targets[i];
+                    tasks[i] = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            bool localExists = File.Exists(t.LocalPath);
+                            etags.TryGetValue(t.EtagKey, out string? cachedEtag);
+
+                            using var req = new HttpRequestMessage(HttpMethod.Head, t.Url);
+                            if (localExists && !string.IsNullOrWhiteSpace(cachedEtag))
+                            {
+                                req.Headers.TryAddWithoutValidation("If-None-Match", cachedEtag);
+                            }
+
+                            using var resp = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead);
+                            if (resp.StatusCode == HttpStatusCode.NotModified)
+                                return null;
+                            if (!resp.IsSuccessStatusCode)
+                                return null;
+
+                            if (!localExists)
+                                return t.Label;
+
+                            string? remoteEtag = resp.Headers.ETag?.ToString();
+                            if (!string.IsNullOrWhiteSpace(cachedEtag) && !string.IsNullOrWhiteSpace(remoteEtag))
+                            {
+                                return string.Equals(cachedEtag.Trim(), remoteEtag.Trim(), StringComparison.OrdinalIgnoreCase)
+                                    ? null
+                                    : t.Label;
+                            }
+
+                            // No cached ETag yet (e.g. fresh release ZIP): compare raw & LF-normalized file size to avoid false alarms
+                            long? remoteLen = resp.Content.Headers.ContentLength;
+                            if (remoteLen.HasValue && remoteLen.Value > 0)
+                            {
+                                long rawLen = new FileInfo(t.LocalPath).Length;
+                                if (rawLen == remoteLen.Value)
+                                    return null;
+                                long lfLen = GetLfNormalizedFileSize(t.LocalPath);
+                                if (lfLen == remoteLen.Value)
+                                    return null;
+                                return t.Label;
+                            }
+
+                            return null;
+                        }
+                        catch
+                        {
+                            return null;
+                        }
+                    });
+                }
+
+                var results = await Task.WhenAll(tasks);
+                foreach (string? label in results)
+                {
+                    if (!string.IsNullOrEmpty(label))
+                        outdated.Add(label);
+                }
+            }
+            catch { }
+
+            return outdated;
         }
     }
 }
