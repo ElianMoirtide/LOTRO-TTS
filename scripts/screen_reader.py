@@ -76,8 +76,6 @@ LEVEL_META_PREFIXES = (
     "questlevel",
     "aufgabenstufe",
     "niveaudequete",
-    "niveau",
-    "nivead",
     "typesolo",
     "typsolo",
     "typefellowship",
@@ -91,6 +89,22 @@ LEVEL_META_PREFIXES = (
     "repeatable",
     "wiederholbar",
     "repetable",
+)
+
+# Normalized prefixes that belong to Item Tooltips / character level bars (never Quest Level headers)
+NON_QUEST_LEVEL_PREFIXES = (
+    "niveauobjet",
+    "niveaudobjet",
+    "niveaumin",
+    "niveaurequis",
+    "niveaudutilisation",
+    "itemlevel",
+    "minimumlevel",
+    "minlevel",
+    "gegenstandsstufe",
+    "mindeststufe",
+    "niveldeobjeto",
+    "nivelminimo",
 )
 
 # Normalized headers for the right-hand Objectives / Rewards column inside LOTRO Quest & Instance dialogs
@@ -205,6 +219,28 @@ CHAT_LINE_RE = re.compile(
 RADAR_COORD_RE = re.compile(
     r"\b\d{1,3}[.,]\d+\s*[NS]\b.*?\b\d{1,3}[.,]\d+\s*[EWO]\b|"
     r"^\s*\d{1,3}[.,]\d+\s*[NS]\s*[,;]?\s*\d{1,3}[.,]\d+\s*[EWO]\s*$",
+    re.IGNORECASE,
+)
+
+# Unmistakable LOTRO Item Tooltip stat / metadata lines (EN / DE / FR / ES)
+ITEM_TOOLTIP_LINE_RE = re.compile(
+    r"^\s*("
+    r"(?:item\s*level|minimum\s*level|gegenstandsstufe|mindeststufe|"
+    r"niveau\s*d['’]?objet|niveau\s*objet|niveau\s*minimum|niveau\s*requis|"
+    r"nivel\s*de\s*objeto|nivel\s*m[ií]nimo)\s*[:;\d]|"
+    r"(?:bind\s+on\s+(?:acquire|equip)|bound\s+to\b|"
+    r"beim\s+(?:aufheben|anlegen)\s+gebunden|gebunden\s+an\b|"
+    r"li[eé]e?\s+[aà]\s+l['’]?(?:obtention|[eé]quipement)|li[eé]e?\s+[aà]\s+\S+|"
+    r"se\s+liga\s+al\b|ligado\s+a\b)|"
+    r"(?:equipped|ausger[uü]stet|[eé]quip[eé]\(?e?\)?|equipado)\s*$|"
+    r"(?:damage|schaden|d[eé]g[aâ]ts|da[nñ]o)\s*[:;]|"
+    r"(?:armour|armor|r[uü]stung|armure|armadura)\s*[:;]\s*\d+|"
+    r"(?:durability|haltbarkeit|durabilit[eé]|durabilidad)\s*[:;]|"
+    r"(?:worth|wert|valeur|valor)\s*[:;]|"
+    r"(?:on\s+equip|beim\s+anlegen|port[eé])\s*[:;]|"
+    r"\d+(?:[.,]\d+)?\s*(?:dps|sps)\b|"
+    r"[+-]\d+(?:[.,]\d+)?%?\s+\w+"
+    r")",
     re.IGNORECASE,
 )
 
@@ -488,17 +524,79 @@ class LotroScreenReader:
     @staticmethod
     def _is_level_meta(b: Dict[str, Any]) -> bool:
         n = b["norm"]
-        if n == "typ" or re.match(r"^Typ\s*[:;]", b["text"], re.I) or any(n.startswith(p) for p in LEVEL_META_PREFIXES):
+        t = b["text"].strip()
+        # Never confuse Item Level tooltips ("Niveau objet : 5") or XP bars ("NIVEAU 5 - 16/593") with Quest Level
+        if any(n.startswith(p) for p in NON_QUEST_LEVEL_PREFIXES):
+            return False
+        if re.search(r"\b\d+\s*/\s*\d+\b", t):
+            return False
+        if n == "typ" or re.match(r"^Typ\s*[:;]", t, re.I) or any(n.startswith(p) for p in LEVEL_META_PREFIXES):
             return True
-        if re.search(r"^(qu[ei]stlevel|aufgabenstufe|niveaude?qu|nivea[ud]\b|ty[pf]esolo|ty[pf]efellowship|ty[pf]e|tyti)", n):
+        if n in ("niveau", "nivead") or re.match(r"^nivea[ud]\s*[:;\d]", t, re.IGNORECASE):
+            return True
+        if re.search(r"^(qu[ei]stlevel|aufgabenstufe|niveaude?qu|ty[pf]esolo|ty[pf]efellowship|ty[pf]e|tyti)", n):
             return True
         return bool(
             re.search(
-                r"\b(QU[EI]ST\s*LEVEL|AUFGABENSTUFE|NIVEAU\s*DE\s*QU|NIVEA[UD]\s*[:;0-9]|TY[PF]E?\s*[:;])\b",
-                b["text"],
+                r"\b(QU[EI]ST\s*LEVEL|AUFGABENSTUFE|NIVEAU\s*DE\s*QU|TY[PF]E?\s*[:;])\b",
+                t,
                 re.IGNORECASE,
             )
         )
+
+    @staticmethod
+    def _find_tooltip_rects(boxes: List[Dict[str, Any]]) -> List[Tuple[float, float, float, float]]:
+        """
+        Detects LOTRO Item Tooltip panels (hover or comparison tooltips) by clustering
+        column-aligned item stat/metadata markers (e.g. 'Niveau objet', 'DPS', 'Lié à', 'Valeur:').
+        Requires >= 2 markers per column so normal quest prose is never falsely flagged.
+        """
+        markers = [b for b in boxes if ITEM_TOOLTIP_LINE_RE.search(b["text"] or "")]
+        if len(markers) < 2:
+            return []
+
+        markers.sort(key=lambda b: (b["x_min"], b["y_min"]))
+        clusters: List[List[Dict[str, Any]]] = []
+        for m in markers:
+            placed = False
+            for cl in clusters:
+                ref_x = min(c["x_min"] for c in cl)
+                med_h = sorted(max(8.0, float(c["h"])) for c in cl)[len(cl) // 2]
+                max_y = max(c["y_max"] for c in cl)
+                min_y = min(c["y_min"] for c in cl)
+                if (
+                    abs(m["x_min"] - ref_x) <= max(38.0, med_h * 2.4)
+                    and (min_y - max(220.0, med_h * 16.0)) <= m["y_min"] <= (max_y + max(220.0, med_h * 16.0))
+                ):
+                    cl.append(m)
+                    placed = True
+                    break
+            if not placed:
+                clusters.append([m])
+
+        rects: List[Tuple[float, float, float, float]] = []
+        for cl in clusters:
+            if len(cl) < 2:
+                continue
+            med_h = sorted(max(8.0, float(c["h"])) for c in cl)[len(cl) // 2]
+            x1 = min(c["x_min"] for c in cl) - max(18.0, med_h * 1.2)
+            # Item title above the first stat line sits to the right of the 32x32 item icon
+            x2 = max(
+                max(c["x_max"] for c in cl) + max(16.0, med_h * 1.0),
+                x1 + max(150.0, med_h * 11.0),
+            )
+            y1 = min(c["y_min"] for c in cl) - max(52.0, med_h * 3.6)
+            y2 = max(c["y_max"] for c in cl) + max(6.0, med_h * 0.5)
+            rects.append((x1, y1, x2, y2))
+
+        # Clamp overlapping horizontal reaches between side-by-side comparison tooltips
+        rects.sort(key=lambda r: r[0])
+        for i in range(len(rects) - 1):
+            x1, y1, x2, y2 = rects[i]
+            nx1, ny1, nx2, ny2 = rects[i + 1]
+            if y1 < ny2 and ny1 < y2 and x2 > nx1:
+                rects[i] = (x1, y1, nx1 - 2.0, y2)
+        return rects
 
     @staticmethod
     def _is_objective_hdr(b: Dict[str, Any]) -> bool:
@@ -866,15 +964,25 @@ class LotroScreenReader:
                 return False
             return chat_rect[0] <= bx["center_x"] <= chat_rect[2] and chat_rect[1] <= bx["center_y"] <= chat_rect[3]
 
+        tooltip_rects = self._find_tooltip_rects(boxes) if require_anchors else []
+
+        def is_inside_tooltip(bx: Dict[str, Any]) -> bool:
+            if not tooltip_rects:
+                return False
+            cx, cy = bx["center_x"], bx["center_y"]
+            return any(r[0] <= cx <= r[2] and r[1] <= cy <= r[3] for r in tooltip_rects)
+
         hud_alerts = [b for b in boxes if self._is_hud_alert(b)]
-        level_boxes = [b for b in boxes if self._is_level_meta(b) and not is_inside_chat(b)]
-        obj_boxes = [b for b in boxes if self._is_objective_hdr(b) and not is_inside_chat(b)]
+        level_boxes = [b for b in boxes if self._is_level_meta(b) and not is_inside_chat(b) and not is_inside_tooltip(b)]
+        obj_boxes = [b for b in boxes if self._is_objective_hdr(b) and not is_inside_chat(b) and not is_inside_tooltip(b)]
         btn_boxes = [b for b in boxes if self._is_dialog_btn(b) and not is_inside_chat(b)]
 
         controls = {id(b) for b in hud_alerts + level_boxes + obj_boxes + btn_boxes}
         non_ctrl_boxes = [
             b for b in boxes if id(b) not in controls
-            and not self._is_chat_or_hud_noise(b) and not is_inside_chat(b)
+            and not self._is_chat_or_hud_noise(b)
+            and not is_inside_chat(b)
+            and not is_inside_tooltip(b)
         ]
         if cropped_fast_path and not (level_boxes or obj_boxes or btn_boxes):
             # The full scan can still recover anchorless instances and riddles.
@@ -980,7 +1088,11 @@ class LotroScreenReader:
                 not b["text"].isupper()
                 and any(
                     nxt is not b
-                    and 0 <= (nxt["y_min"] - b["y_max"]) <= max(22.0, b["h"] * 0.95)
+                    and not nxt["text"].isupper()
+                    and 0 <= (nxt["y_min"] - b["y_max"]) <= max(
+                        22.0,
+                        b["h"] * (2.6 if b["text"].rstrip().endswith(("'", '"', "»", "”", "’", ".", "!", "?")) else 0.95),
+                    )
                     and abs(nxt["x_min"] - b["x_min"]) <= max(28.0, b["h"] * 1.4)
                     for nxt in non_ctrl_boxes
                 )
@@ -1068,21 +1180,32 @@ class LotroScreenReader:
 
             is_inst_prefix = bool(re.search(r"^(INSTANZ|INSTANCE)\b", b["text"], re.IGNORECASE))
 
-            # Check coherent left-aligned paragraph structure (4+ lines aligned on left margin)
+            # Check coherent left-aligned paragraph structure (4+ lines aligned on left margin).
+            # Exclude lists dominated by ALL-CAPS item rewards (e.g. 'HACHE AFFÛTÉE', 'DAGUE AFFÛTÉE')
+            # even when a nearby quest-tracker title + 1-2 objective lines sit above them.
+            prose_body_lines = [
+                ln for ln in body_lines
+                if not (ln["text"].strip().isupper() and any(ch.isalpha() for ch in ln["text"]))
+            ]
+            is_all_caps_list = (
+                (len(body_lines) >= 2 and len(prose_body_lines) == 0)
+                or (len(body_lines) >= 3 and len(prose_body_lines) * 3 < len(body_lines))
+            )
+
             align_tol = max(35.0, b["h"] * 1.6)
             has_aligned_paragraph = False
-            if len(body_lines) >= 4:
+            if not is_all_caps_list and len(body_lines) >= 4:
                 x_mins = sorted(ln["x_min"] for ln in body_lines[:6])
                 if (x_mins[-1] - x_mins[0]) <= align_tol:
                     has_aligned_paragraph = True
             has_compact_aligned = False
-            if not has_aligned_paragraph and 2 <= len(body_lines) <= 3:
+            if not is_all_caps_list and not has_aligned_paragraph and 2 <= len(body_lines) <= 3:
                 x_mins = sorted(ln["x_min"] for ln in body_lines)
                 if (x_mins[-1] - x_mins[0]) <= max(20.0, b["h"] * 1.1):
                     has_compact_aligned = True
 
             body_char_count = sum(len((ln["text"] or "").strip()) for ln in body_lines)
-            has_strong_prose_block = has_aligned_paragraph and len(body_lines) >= 5 and body_char_count >= 160
+            has_strong_prose_block = has_aligned_paragraph and len(prose_body_lines) >= 5 and body_char_count >= 160
 
             # A tracker entry can perfectly match a DB title AND an objective.
             # Require layout evidence independent of the DB for every cached hit.
@@ -1118,6 +1241,8 @@ class LotroScreenReader:
                     score += 75.0
             if is_inst_prefix:
                 score += 110.0
+            if is_all_caps_list and not local_levels:
+                score -= 180.0
             if has_strong_prose_block:
                 score += 70.0
             elif has_aligned_paragraph:
@@ -1579,14 +1704,24 @@ class LotroScreenReader:
                     continue
                 # A hash hit is only a candidate. Verify the surrounding prose
                 # and reject ambiguous openings shared by different stages.
-                normalized = normalize_text_for_matching(re.sub(r"\$\{[^}]*\}", "", body[:512]))
+                normalized = normalize_text_for_matching(re.sub(r"\$\{[^}]*\}", "", body[:1024]))
                 sample = normalized[:len(head)]
                 matcher = SequenceMatcher(None, head, sample, autojunk=False)
-                if matcher.quick_ratio() < 0.75:
-                    continue
-                similarity = matcher.ratio()
+                similarity = matcher.ratio() if matcher.quick_ratio() >= 0.70 else 0.0
                 if similarity >= (0.90 if len(head) < 40 else 0.75):
                     matches.append((similarity, qid, title or en, body, npc, tid))
+                elif len(head) >= 45 and len(normalized) > len(head):
+                    # Recover full quest dialogue when top lines are occluded by a tooltip or scrolled off-screen.
+                    full_matcher = SequenceMatcher(None, head, normalized, autojunk=False)
+                    blk = full_matcher.find_longest_match(0, len(head), 0, len(normalized))
+                    if blk.size >= 24:
+                        aligned_start = max(0, blk.b - blk.a)
+                        aligned_sample = normalized[aligned_start : aligned_start + len(head)]
+                        if len(aligned_sample) >= max(40, int(len(head) * 0.75)):
+                            aligned_sim = SequenceMatcher(None, head, aligned_sample, autojunk=False).ratio()
+                            if aligned_sim >= 0.85:
+                                # Slight tie-break preference (-0.02) for true start-of-dialogue matches
+                                matches.append((aligned_sim - 0.02, qid, title or en, body, npc, tid))
             if not matches:
                 return missing
             matches.sort(key=lambda r: r[0], reverse=True)
@@ -1669,7 +1804,15 @@ class LotroScreenReader:
                 if candidate_matches:
                     break
 
-        # 4. Target NPC Fallback (when title is distorted or not found in index)
+        # 4. Exact / aligned dialogue-opening match BEFORE fuzzy Target-NPC guessing:
+        #    When the title is missing/occluded, a verbatim prose match in Openings is far
+        #    more reliable than a loose NPC fallback (which can false-match if a nearby NPC is targeted).
+        if not candidate_matches and dialog_text and len(dialog_text.strip()) >= 20:
+            recovered = self._match_dialogue_opening(dialog_text, lang_clean, player_info)
+            if recovered[0] is not None:
+                return recovered
+
+        # 5. Target NPC Fallback (when title is distorted and verbatim opening lookup did not match)
         if not candidate_matches and target_npc:
             try:
                 conn = self._get_db_conn()
