@@ -24,7 +24,7 @@ namespace LotroTtsGui
     public class MainWindow : Window
     {
         private const int RequiredQuestSchema = 3;
-        public const string AppVersion = "v2.0-rc12";
+        public const string AppVersion = "v2.0-rc13";
 
         private readonly string baseDir;
         private string pythonExe;
@@ -391,7 +391,8 @@ namespace LotroTtsGui
             {
                 "de — Deutsch (German)",
                 "en — English",
-                "fr — Français (French)"
+                "fr — Français (French)",
+                "es — Español (LOTRO en Español)"
             });
             cmbClientLang.SelectionChanged += (s, e) => SaveConfig();
 
@@ -401,7 +402,7 @@ namespace LotroTtsGui
                 "de — Deutsch (Native Voices)",
                 "en — English (Native Voices)",
                 "fr — Français (Native Voices)",
-                "es — Español (Voice Cloning)",
+                "es — Español",
                 "it — Italiano (Translated)",
                 "nl — Nederlands (Translated)"
             });
@@ -409,6 +410,7 @@ namespace LotroTtsGui
             {
                 PopulateNarratorVoices();
                 SaveConfig();
+                if (!isLoadingConfig && IsPiper) RefreshSystemStatus(checkDbAsync: false);
             };
 
             // Dropdown 3: Compute Mode (Vulkan entry is dynamically shown only when Qwen3-TTS is selected)
@@ -506,7 +508,8 @@ namespace LotroTtsGui
                 ItemsSource = new[]
                 {
                     "omnivoice — OmniVoice (Quality)",
-                    "qwen3 — Qwen3-TTS (Fast / Low-End / Vulkan / CPU)"
+                    "qwen3 — Qwen3-TTS (CUDA / Vulkan / CPU)",
+                    "piper — Piper (CPU narrator, no cloning)"
                 },
                 SelectedIndex = 0
             };
@@ -515,6 +518,11 @@ namespace LotroTtsGui
                 bool isQwen = GetSelectedCode(cmbTtsEngine, "omnivoice") == "qwen3";
                 if (pnlQwenModel != null) pnlQwenModel.IsVisible = isQwen;
                 UpdateComputeModeItems(isQwen);
+                if (chkNarratorMode != null)
+                {
+                    chkNarratorMode.IsEnabled = !IsPiper;
+                    cmbNarratorVoice.IsEnabled = !IsPiper && chkNarratorMode.IsChecked == true;
+                }
                 SaveConfig();
                 RefreshSystemStatus(checkDbAsync: false);
             };
@@ -1516,7 +1524,7 @@ namespace LotroTtsGui
                     if (root.TryGetProperty("tts_engine", out var te))
                     {
                         string engCode = (te.GetString() ?? "omnivoice").Trim().ToLowerInvariant();
-                        SelectByPrefix(cmbTtsEngine, engCode.StartsWith("qwen") ? "qwen3" : "omnivoice");
+                        SelectByPrefix(cmbTtsEngine, engCode.StartsWith("qwen") ? "qwen3" : engCode == "piper" ? "piper" : "omnivoice");
                     }
                     if (root.TryGetProperty("qwen_model", out var qmProp))
                     {
@@ -1587,7 +1595,7 @@ namespace LotroTtsGui
                     {
                         bool isNarrator = nm.GetBoolean();
                         chkNarratorMode.IsChecked = isNarrator;
-                        cmbNarratorVoice.IsEnabled = isNarrator;
+                        cmbNarratorVoice.IsEnabled = isNarrator && !IsPiper;
                     }
 
                     if (root.TryGetProperty("narrator_voice", out var nv) && !string.IsNullOrWhiteSpace(nv.GetString()))
@@ -1931,6 +1939,47 @@ namespace LotroTtsGui
             }
         }
 
+        private bool IsPiper => cmbTtsEngine != null && GetSelectedCode(cmbTtsEngine, "omnivoice") == "piper";
+
+        private bool IsPiperReady()
+        {
+            if (!File.Exists(pythonExe)) return false;
+            string language = GetSelectedCode(cmbTtsLang, "de");
+            string manifest = Path.Combine(baseDir, "data", "piper_voices.json");
+            if (!File.Exists(manifest)) return false;
+            try
+            {
+                using var doc = JsonDocument.Parse(File.ReadAllText(manifest));
+                if (!doc.RootElement.TryGetProperty(language, out var spec)
+                    || !spec.TryGetProperty("voice", out var voice) || !spec.TryGetProperty("size", out var size))
+                    return false;
+                string model = Path.Combine(baseDir, "models", "piper", voice.GetString() + ".onnx");
+                if (!File.Exists(model) || new FileInfo(model).Length != size.GetInt64()
+                    || !File.Exists(model + ".json")) return false;
+            }
+            catch (Exception ex) when (ex is IOException or JsonException or InvalidOperationException or FormatException)
+            {
+                return false;
+            }
+
+            static bool HasPackages(string dir) =>
+                Directory.Exists(Path.Combine(dir, "piper_tts")) &&
+                Directory.Exists(Path.Combine(dir, "rapidocr_onnxruntime")) &&
+                Directory.Exists(Path.Combine(dir, "onnxruntime")) &&
+                Directory.Exists(Path.Combine(dir, "scipy")) &&
+                File.Exists(Path.Combine(dir, "soundfile.py")) &&
+                File.Exists(Path.Combine(dir, "sounddevice.py"));
+
+            if (OperatingSystem.IsWindows())
+            {
+                string win = Path.Combine(baseDir, "python", "win64");
+                return HasPackages(Path.Combine(win, "Lib", "site-packages")) && EnsureEmbeddedPythonSiteEnabled(win);
+            }
+            string lib = Path.Combine(baseDir, "python", "linux64", "lib");
+            return Directory.Exists(lib) && Array.Exists(Directory.GetDirectories(lib, "python3*"),
+                d => HasPackages(Path.Combine(d, "site-packages")));
+        }
+
         private bool IsAiEnvironmentReady()
         {
             string incompleteMarker = Path.Combine(baseDir, "python", ".setup_incomplete");
@@ -1938,6 +1987,7 @@ namespace LotroTtsGui
                 return false;
 
             string activeEngine = cmbTtsEngine != null ? GetSelectedCode(cmbTtsEngine, "omnivoice") : "omnivoice";
+            if (activeEngine == "piper") return IsPiperReady();
             if (activeEngine == "qwen3")
             {
                 string qModel = cmbQwenModel != null ? GetSelectedCode(cmbQwenModel, "0.6b") : "0.6b";
@@ -2280,7 +2330,8 @@ namespace LotroTtsGui
                 if (IsAiEnvironmentReady())
                 {
                     string hw = "CPU";
-                    if (activeEngine == "qwen3")
+                    if (activeEngine == "piper") hw = "Piper (CPU)";
+                    else if (activeEngine == "qwen3")
                     {
                         string engineDir = Path.Combine(baseDir, "engine", "audiocpp");
                         if (Directory.Exists(engineDir))
@@ -2329,7 +2380,7 @@ namespace LotroTtsGui
                         }
                     }
 
-                    bool hasFfmpeg = IsFfmpegAvailable();
+                    bool hasFfmpeg = IsPiper || IsFfmpegAvailable();
                     if (hasFfmpeg)
                     {
                         lblEnvStatus.Text = $"Ready ({hw})";
@@ -2344,8 +2395,13 @@ namespace LotroTtsGui
                 else
                 {
                     string incompleteMarker = Path.Combine(baseDir, "python", ".setup_incomplete");
-                    string engName = activeEngine == "qwen3" ? $"Qwen3 {qModel.ToUpperInvariant()}" : "OmniVoice";
-                    if (File.Exists(incompleteMarker))
+                    string engName = IsPiper ? "Piper " + GetSelectedCode(cmbTtsLang, "de").ToUpperInvariant() : activeEngine == "qwen3" ? $"Qwen3 {qModel.ToUpperInvariant()}" : "OmniVoice";
+                    if (IsPiper && GetSelectedCode(cmbTtsLang, "de") is "it" or "nl")
+                    {
+                        lblEnvStatus.Text = "Piper requires DE, EN, FR or ES";
+                        lblEnvStatus.Foreground = amberWarn;
+                    }
+                    else if (File.Exists(incompleteMarker))
                     {
                         lblEnvStatus.Text = "Incomplete / Failed (Click Setup TTS)";
                         lblEnvStatus.Foreground = redStop;
@@ -2424,8 +2480,8 @@ namespace LotroTtsGui
                 if (cmbTtsEngine != null) cmbTtsEngine.IsEnabled = enabled;
                 if (cmbQwenModel != null) cmbQwenModel.IsEnabled = enabled;
                 chkMiddleMouse.IsEnabled = enabled;
-                chkNarratorMode.IsEnabled = enabled;
-                cmbNarratorVoice.IsEnabled = enabled && (chkNarratorMode.IsChecked ?? false);
+                chkNarratorMode.IsEnabled = enabled && !IsPiper;
+                cmbNarratorVoice.IsEnabled = enabled && !IsPiper && (chkNarratorMode.IsChecked ?? false);
                 UpdateServiceActionButtons();
             });
         }
@@ -2687,7 +2743,7 @@ namespace LotroTtsGui
             SaveConfig();
 
             bool aiReady = IsAiEnvironmentReady();
-            bool ffmpegReady = aiReady && IsFfmpegAvailable();
+            bool ffmpegReady = aiReady && (IsPiper || IsFfmpegAvailable());
             bool pluginInstalled = IsPluginInstalled();
             bool pluginOutdated = pluginInstalled && IsPluginUpdateAvailable();
 
@@ -2770,7 +2826,7 @@ namespace LotroTtsGui
                     {
                         string curEng = GetSelectedCode(cmbTtsEngine, "omnivoice");
                         string curMod = GetSelectedCode(cmbQwenModel, "0.6b");
-                        var dlg = new SetupAiDialog(curEng, curMod);
+                        var dlg = new SetupAiDialog(curEng, curMod, GetSelectedCode(cmbTtsLang, "de"));
                         await dlg.ShowDialog(this);
                         if (string.IsNullOrEmpty(dlg.SelectedMode)) return;
 
@@ -2810,6 +2866,7 @@ namespace LotroTtsGui
 
         private void RunSequentialTasksAndStartService(string? setupEngine, string? setupModel, string? setupMode, bool buildDb, bool updateSources = false)
         {
+            string setupLang = GetSelectedCode(cmbTtsLang, "de");
             isTaskRunning = true;
             SetButtonsEnabled(false);
             btnStartStop.IsEnabled = false;
@@ -2837,9 +2894,9 @@ namespace LotroTtsGui
                     {
                         string eng = string.IsNullOrEmpty(setupEngine) ? "omnivoice" : setupEngine;
                         string mod = string.IsNullOrEmpty(setupModel) ? "0.6b" : setupModel;
-                        string label = eng == "qwen3" ? $"QWEN3 {mod.ToUpperInvariant()} / {setupMode.ToUpperInvariant()}" : $"OMNIVOICE / {setupMode.ToUpperInvariant()}";
+                        string label = eng == "piper" ? $"Piper / CPU / {setupLang.ToUpperInvariant()}" : eng == "qwen3" ? $"QWEN3 {mod.ToUpperInvariant()} / {setupMode.ToUpperInvariant()}" : $"OMNIVOICE / {setupMode.ToUpperInvariant()}";
                         AppendLog($"\n>>> Running First-Time TTS Environment Setup ({label})...", goldAccent);
-                        int code = RunPythonBlocking($"-u \"scripts/setup_tts.py\" --engine {eng} --model {mod} --mode {setupMode}");
+                        int code = RunPythonBlocking($"-u \"scripts/setup_tts.py\" --engine {eng} --model {mod} --mode {setupMode}" + (eng == "piper" ? $" --lang {setupLang}" : ""));
                         RefreshSystemStatus();
                         if (code != 0)
                         {
@@ -3341,6 +3398,12 @@ namespace LotroTtsGui
             if (OperatingSystem.IsWindows())
                 EnsureEmbeddedPythonSiteEnabled(Path.Combine(baseDir, "python", "win64"));
 
+            if (IsPiper && !IsPiperReady())
+            {
+                AppendLog("[NOTICE] Run Setup TTS for the selected Piper language (DE, EN, FR or ES) first.", amberWarn);
+                return;
+            }
+
             var fallbackProf = GetFallbackPlayerProfile();
             var effectivePlayer = (detectedPlayerProfile != null && !string.IsNullOrWhiteSpace(detectedPlayerProfile.Name))
                 ? detectedPlayerProfile
@@ -3356,7 +3419,7 @@ namespace LotroTtsGui
                 ComputeMode = GetSelectedCode(cmbComputeMode, "auto"),
                 Speed = Math.Clamp((int)(Math.Round(sliderSpeed.Value / 5.0) * 5), 75, 135),
                 ParagraphPauseMs = paragraphPauseMs,
-                NarratorMode = chkNarratorMode?.IsChecked ?? false,
+                NarratorMode = !IsPiper && chkNarratorMode?.IsChecked == true,
                 NarratorVoice = GetSelectedVoiceId(cmbNarratorVoice, savedNarratorVoice),
                 CurrentZoneCategoryId = currentZoneCategoryId,
                 CurrentZoneName = currentZoneName,
@@ -3438,7 +3501,7 @@ namespace LotroTtsGui
                 ComputeMode = GetSelectedCode(cmbComputeMode, "auto"),
                 ClientLang = GetSelectedCode(cmbClientLang, "de"),
                 TtsLang = GetSelectedCode(cmbTtsLang, "de"),
-                NarratorMode = chkNarratorMode?.IsChecked ?? false,
+                NarratorMode = !IsPiper && chkNarratorMode?.IsChecked == true,
                 ReportEndpointOverride = savedReportEndpoint,
                 RecentLogExcerpt = logExcerpt,
                 LastScanScreenshotPath = previewReady ? Path.Combine(baseDir, "cache", "last_scan.jpg") : ""
@@ -3516,12 +3579,12 @@ namespace LotroTtsGui
             string replayArg = string.IsNullOrWhiteSpace(replayHotkey) ? "none" : replayHotkey;
             string skipArg = string.IsNullOrWhiteSpace(skipHotkey) ? "none" : skipHotkey;
 
-            bool narratorMode = chkNarratorMode.IsChecked ?? false;
+            bool narratorMode = !IsPiper && chkNarratorMode.IsChecked == true;
             string narratorVoice = GetSelectedVoiceId(cmbNarratorVoice, savedNarratorVoice);
 
             string engineArgs = ttsEngine == "qwen3"
                 ? $" --tts-engine qwen3 --qwen-model {qwenModel}"
-                : " --tts-engine omnivoice";
+                : $" --tts-engine {ttsEngine}";
 
             string args = $"-u \"scripts/lotro_service.py\" --client-lang {clientLang} --tts-lang {ttsLang} --mode {mode}{engineArgs} --volume {volume} --speed {speed} --paragraph-pause-ms {paragraphPauseMs} --stop-hotkey {stopHotkey} --replay-hotkey {replayArg} --skip-hotkey {skipArg} --emit-duck-events --gui-ipc" +
                           (qMode ? " --queue-mode" : "") +
@@ -3535,7 +3598,7 @@ namespace LotroTtsGui
             string lotroDocsDir = Path.TrimEndingDirectorySeparator(LotroPathDetector.GetLotroDocumentsDir());
             args += $" --docs-dir \"{lotroDocsDir}\"";
 
-            string engineLabel = ttsEngine == "qwen3" ? $"Qwen3 {qwenModel.ToUpperInvariant()}" : "OmniVoice";
+            string engineLabel = IsPiper ? "Piper" : ttsEngine == "qwen3" ? $"Qwen3 {qwenModel.ToUpperInvariant()}" : "OmniVoice";
             AppendLog("\n======================================================================", goldAccent);
             AppendLog($"Starting LOTRO-TTS Service [Engine: {engineLabel} | Client: {clientLang.ToUpperInvariant()} | TTS: {ttsLang.ToUpperInvariant()} | Mode: {mode.ToUpperInvariant()} | Vol: {volume}% | Speed: {speed}%]...", goldAccent);
             string stopHint = (!qMode && useMouse) ? $"[{stopHotkey.ToUpperInvariant()}] or [MOUSE 3]" : $"[{stopHotkey.ToUpperInvariant()}]";
@@ -3754,12 +3817,13 @@ namespace LotroTtsGui
 
             string curEng = GetSelectedCode(cmbTtsEngine, "omnivoice");
             string curMod = GetSelectedCode(cmbQwenModel, "0.6b");
-            var dlg = new SetupAiDialog(curEng, curMod);
+            var dlg = new SetupAiDialog(curEng, curMod, GetSelectedCode(cmbTtsLang, "de"));
             await dlg.ShowDialog(this);
             if (string.IsNullOrEmpty(dlg.SelectedMode)) return;
             string eng = dlg.SelectedEngine;
             string mod = dlg.SelectedModel;
             string mode = dlg.SelectedMode;
+            string setupLang = GetSelectedCode(cmbTtsLang, "de");
 
             SelectByPrefix(cmbTtsEngine, eng);
             SelectByPrefix(cmbQwenModel, mod);
@@ -3777,7 +3841,7 @@ namespace LotroTtsGui
             SetButtonsEnabled(false);
             btnStartStop.IsEnabled = false;
 
-            string label = eng == "qwen3" ? $"QWEN3 {mod.ToUpperInvariant()} / {mode.ToUpperInvariant()}" : $"OMNIVOICE / {mode.ToUpperInvariant()}";
+            string label = eng == "piper" ? $"Piper / CPU / {setupLang.ToUpperInvariant()}" : eng == "qwen3" ? $"QWEN3 {mod.ToUpperInvariant()} / {mode.ToUpperInvariant()}" : $"OMNIVOICE / {mode.ToUpperInvariant()}";
             AppendLog($"\n>>> TTS Environment Setup ({label})...", goldAccent);
             ThreadPool.QueueUserWorkItem(_ =>
             {
@@ -3796,7 +3860,7 @@ namespace LotroTtsGui
                     }
                 }
 
-                int code = RunPythonBlocking($"-u \"scripts/setup_tts.py\" --engine {eng} --model {mod} --mode {mode}");
+                int code = RunPythonBlocking($"-u \"scripts/setup_tts.py\" --engine {eng} --model {mod} --mode {mode}" + (eng == "piper" ? $" --lang {setupLang}" : ""));
                 if (code == 0 && !IsDatabaseReady())
                 {
                     AppendLog("\n>>> Building SQLite Quest Database (data/lotro.db)...", goldAccent);
@@ -3860,8 +3924,8 @@ namespace LotroTtsGui
 
             string engineArgs = ttsEngine == "qwen3"
                 ? $" --tts-engine qwen3 --qwen-model {qwenModel}"
-                : " --tts-engine omnivoice";
-            string engLabel = ttsEngine == "qwen3" ? $"Qwen3:{qwenModel.ToUpperInvariant()}" : "OmniVoice";
+                : $" --tts-engine {ttsEngine}";
+            string engLabel = IsPiper ? "Piper" : ttsEngine == "qwen3" ? $"Qwen3:{qwenModel.ToUpperInvariant()}" : "OmniVoice";
 
             string args = $"-u \"scripts/tts_speaker.py\" --npc \"Galadriel\" --lang {ttsLang} --device {mode}{engineArgs} --volume {volume} --speed {speed} --emit-voice-meta --text \"{sampleText}\"";
             RunBackgroundToolTask($"Testing {engLabel} Voice Output (Galadriel / {ttsLang.ToUpperInvariant()} / Mode: {mode.ToUpperInvariant()} / Vol: {volume}% / Speed: {speed}%)", args);
@@ -3876,7 +3940,8 @@ namespace LotroTtsGui
                 currentCode = "auto";
             }
 
-            string[] items = isQwen
+            if (IsPiper) currentCode = "cpu";
+            string[] items = IsPiper ? new[] { "cpu — CPU Only" } : isQwen
                 ? new[]
                 {
                     "auto — Auto (GPU / Vulkan / Low-End / CPU)",
@@ -3932,7 +3997,7 @@ namespace LotroTtsGui
 
             var lblTitle = new TextBlock
             {
-                Text = "New Optional Engine: Qwen3-TTS (Fast / Low-End / Vulkan / CPU)",
+                Text = "Choose a voice engine for your PC",
                 FontSize = 15,
                 FontWeight = FontWeight.Bold,
                 Foreground = goldAccent,
@@ -3954,11 +4019,11 @@ namespace LotroTtsGui
             {
                 Text =
                     "OmniVoice remains the default engine for the highest voice quality (including its Low-End GPU mode).\n\n" +
-                    "New in this release: You can now optionally switch to Qwen3-TTS — a faster, lightweight alternative that is ideal for:\n" +
+                    "Qwen3-TTS offers voice cloning with lower memory use. Try it on:\n" +
                     "  • Low-End GPUs (<= 6 GB VRAM)\n" +
                     "  • AMD Radeon (RX 5000–9000) & Intel Arc / integrated graphics (Vulkan)\n" +
-                    "  • CPU-only systems\n\n" +
-                    "To try it, select 'Qwen3-TTS' under TTS Engine and click 'Setup TTS (GPU/CPU)'.",
+                    "\nCPU cloning may take minutes per sentence. For older CPUs try Piper, a single narrator without cloning (DE, EN, FR, ES).\n\n" +
+                    "Select an engine under TTS Engine and click 'Setup TTS (GPU/CPU)'.",
                 FontSize = 12.5,
                 Foreground = textLight,
                 TextWrapping = TextWrapping.Wrap,

@@ -11,6 +11,8 @@ import re
 import sys
 import sqlite3
 import threading
+import time
+from functools import wraps
 import unicodedata
 import zlib
 from array import array
@@ -63,6 +65,9 @@ HUD_ALERT_PREFIXES = (
     "quetesenattente",
     "misiondisponible",
     "misionesdisponibles",
+    "misionespendientes",
+    "misioncompletada",
+    "hazanacompletada",
     "questcompleted",
     "aufgabeabgeschlossen",
     "queteterminee",
@@ -76,6 +81,12 @@ LEVEL_META_PREFIXES = (
     "questlevel",
     "aufgabenstufe",
     "niveaudequete",
+    "niveldemision",
+    "niveldelamision",
+    "nivelmision",
+    "tiposolo",
+    "tipoensolitario",
+    "tipocomunidad",
     "typesolo",
     "typsolo",
     "typefellowship",
@@ -121,6 +132,12 @@ OBJECTIVE_HEADERS = (
     "objectifsuivant",
     "objectifactuel",
     "objectifs",
+    "siguienteobjetivo",
+    "proximoobjetivo",
+    "objetivosiguiente",
+    "objetivoactual",
+    "objetivos",
+    "recompensas",
     "rewards",
     "belohnungen",
     "recompenses",
@@ -195,8 +212,17 @@ DIALOG_BUTTON_TOKENS = {
     "voyagermaintenant",
     "voyagerplustard",
     "aceptar",
+    "aceptarmision",
+    "aceptarlamision",
     "rechazar",
+    "rechazarlamision",
     "continuar",
+    "terminar",
+    "terminarahora",
+    "terminarmastarde",
+    "terminarlamision",
+    "completarlamision",
+    "finalizarlamision",
     "finalizar",
     "finalizarahora",
     "finalizarmastarde",
@@ -211,10 +237,13 @@ DIALOG_BUTTON_TOKENS = {
 CHAT_LINE_RE = re.compile(
     r"^(\[(World|LFF|Trade|Kinship|General|Regional|OOC|Fellowship|Raid|Officer|Advice|Glff|"
     r"Welt|SNG|Handel|Sippe|Allgemein|Gefahrten|Gefährten|Schlachtzug|Beratung|"
-    r"Monde|Confrerie|Confrérie|Commerce|Conseil)\]|"
+    r"Monde|Confrerie|Confrérie|Commerce|Conseil|"
+    r"Mundo|Comercio|Hermandad|Comunidad|Banda|Consejo)\]|"
     r"(To\s+\w+\s*:|Say\s*:|Screenshot\s*\[)|\d+\s*FPS\b)",
     re.IGNORECASE,
 )
+
+INSTANCE_TITLE_RE = re.compile(r"^(?:INSTANZ|INSTANCE|INSTANCIA)\b", re.IGNORECASE)
 
 RADAR_COORD_RE = re.compile(
     r"\b\d{1,3}[.,]\d+\s*[NS]\b.*?\b\d{1,3}[.,]\d+\s*[EWO]\b|"
@@ -253,6 +282,20 @@ class PlayerInfo:
     player_class: str = ""
 
 
+def _timed_scan_step(field):
+    """Accumulate all attempts, including title rescue and fallback passes."""
+    def decorate(method):
+        @wraps(method)
+        def timed(self, *args, **kwargs):
+            start = time.perf_counter()
+            try:
+                return method(self, *args, **kwargs)
+            finally:
+                self.scan_ms[field] += (time.perf_counter() - start) * 1000
+        return timed
+    return decorate
+
+
 class LotroScreenReader:
     def __init__(self, db_path: Optional[str] = None, eager_init: bool = True, use_gpu_ocr: bool = True):
         if db_path is None:
@@ -261,6 +304,7 @@ class LotroScreenReader:
         else:
             self.db_path = Path(db_path)
 
+        self.scan_ms = {"ocr": 0.0, "lookup": 0.0}
         self.ocr_engine = None
         self.use_gpu_ocr = bool(use_gpu_ocr)
         self._ocr_on_cuda = False
@@ -530,9 +574,9 @@ class LotroScreenReader:
             return False
         if re.search(r"\b\d+\s*/\s*\d+\b", t):
             return False
-        if n == "typ" or re.match(r"^Typ\s*[:;]", t, re.I) or any(n.startswith(p) for p in LEVEL_META_PREFIXES):
+        if n in ("typ", "tipo") or re.match(r"^(?:Typ|Tipo)\s*[:;]", t, re.I) or n.startswith(LEVEL_META_PREFIXES):
             return True
-        if n in ("niveau", "nivead") or re.match(r"^nivea[ud]\s*[:;\d]", t, re.IGNORECASE):
+        if n in ("niveau", "nivead", "nivel") or re.match(r"^(?:nivea[ud]|nivel)\s*[:;\d]", t, re.IGNORECASE):
             return True
         if re.search(r"^(qu[ei]stlevel|aufgabenstufe|niveaude?qu|ty[pf]esolo|ty[pf]efellowship|ty[pf]e|tyti)", n):
             return True
@@ -714,6 +758,7 @@ class LotroScreenReader:
         merged.sort(key=lambda b: (b["y_min"], b["x_min"]))
         return merged
 
+    @_timed_scan_step("ocr")
     def _detect_and_recognize(
         self,
         img,
@@ -797,6 +842,42 @@ class LotroScreenReader:
 
         return self._merge_same_line_fragments(boxes)
 
+    @staticmethod
+    def _cpu_dialog_frame(img):
+        """Propose one two-column LOTRO frame from long vertical borders, without OCR."""
+        import cv2
+        import numpy as np
+
+        h, w = img.shape[:2]
+        if w < 640 or h < 360:
+            return None
+        # Work at most at 1080p. Keep the actual OCR crop at native resolution.
+        scale = min(1.0, 1920 / w, 1080 / h)
+        small = cv2.resize(img, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA) if scale < 1 else img
+        gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY) if small.ndim == 3 else small
+        edges = cv2.convertScaleAbs(cv2.Sobel(gray, cv2.CV_16S, 1, 0))
+        mask = cv2.threshold(edges, 55, 255, cv2.THRESH_BINARY)[1]
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((80, 1), np.uint8))
+        contours = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]
+        bars = sorted((cv2.boundingRect(c) for c in contours), key=lambda r: -r[3])[:32]
+        for x, y, _, height in bars:
+            if height < 135:
+                break
+            for right, top, _, length in bars:
+                width = right - x
+                if not 1.22 * height <= width <= 1.85 * height:
+                    continue
+                if abs(top - y) > height * 0.05 or abs(length - height) > height * 0.12:
+                    continue
+                # A central divider must span most of the body, beneath the title.
+                if any(abs(cx - (x + right) / 2) < width * 0.06
+                       and y <= cy <= y + height * 0.24 and height * 0.6 <= ch <= height
+                       for cx, cy, _, ch in bars):
+                    pad = height * 0.08
+                    return (max(0, int((x - pad) / scale)), max(0, int((y - pad) / scale)),
+                            min(w, int((right + pad) / scale)), min(h, int((y + height + pad) / scale)))
+        return None
+
     def scan_screen_with_cache(
         self, full_screen_img, target_npc: str = "", lang: str = "de", player_info: PlayerInfo = PlayerInfo()
     ) -> Dict[str, Any]:
@@ -808,6 +889,7 @@ class LotroScreenReader:
         import numpy as np
         from PIL import Image
 
+        self.scan_ms = {"ocr": 0.0, "lookup": 0.0}
         if isinstance(full_screen_img, Image.Image):
             full_screen_img = np.array(full_screen_img)
 
@@ -861,6 +943,25 @@ class LotroScreenReader:
             # Dialog moved, resized, closed, or did not match DB -> invalidate stale cache before full-screen scan
             self.cached_window_box = None
             self.cached_title_strip = None
+
+        # On CPU avoid running the neural detector over the whole HUD. The frame
+        # is only a hint: short_crop requires a unique matching title, level metadata,
+        # >=60 body characters and a matching DB stage. Never return partial text.
+        if self._quest_index_loaded and not self._ocr_on_cuda and (self.ocr_engine is not None or not self.use_gpu_ocr):
+            frame = self._cpu_dialog_frame(full_screen_img)
+            if frame:
+                left, top, right, bottom = frame
+                end = top + (bottom - top) // 2
+                res = self._scan_array(
+                    full_screen_img[top:end, left:right], target_npc=target_npc, lang=lang,
+                    require_anchors=False, cropped_fast_path=True, short_crop=True,
+                    offset=(left, top), player_info=player_info,
+                )
+                if res.get("db_text") and res.get("final_text"):
+                    self.cached_window_box = res["window_box"] = frame
+                    self.cached_title_strip = res.pop("_title_strip")
+                    print(f"[LotroScreenReader] Verified CPU dialog crop: {frame}")
+                    return res
 
         # 2. Full-screen anchor-verified scan
         res = self._scan_array(
@@ -1035,13 +1136,19 @@ class LotroScreenReader:
             if has_header_above:
                 continue
 
-            # Also reject floating HUD/tracker text far above a dialog whose actual headers sit much lower
+            local_levels = [
+                a for a in level_boxes
+                if win_left_est <= a["center_x"] <= win_right_est
+                and 0 <= a["y_min"] - b["y_min"] <= max(130.0, b["h"] * 4.5)
+            ]
+            # A distant objective can follow a long dialogue with its own level row.
+            # Only reject floating HUD text when the actual headers are all far below.
             has_distant_dialog_below = any(
                 win_left_est <= hdr["center_x"] <= win_right_est
                 and max(240.0, b["h"] * 8.5) < (hdr["y_min"] - b["y_min"]) <= max_win_h
                 for hdr in (level_boxes + obj_boxes)
             )
-            if require_anchors and has_distant_dialog_below:
+            if require_anchors and has_distant_dialog_below and not local_levels:
                 continue
 
             clean_t = re.sub(r"^[^\w\s]+|[^\w\s]+$", "", b["text"]).strip()
@@ -1061,11 +1168,6 @@ class LotroScreenReader:
                 for prev in non_ctrl_boxes
             )
 
-            local_levels = [
-                a for a in level_boxes
-                if win_left_est <= a["center_x"] <= win_right_est
-                and 0 <= a["y_min"] - b["y_min"] <= max(130.0, b["h"] * 4.5)
-            ]
             max_obj_dy = max(240.0, b["h"] * 8.5) if (local_levels or q_id) else max(115.0, b["h"] * 5.0)
             local_objs_above = [
                 a for a in obj_boxes
@@ -1178,7 +1280,7 @@ class LotroScreenReader:
                 min_btn_xmax = body_left - max(50.0, b["h"] * 2.5)
                 local_btns = [a for a in local_btns if a["x_max"] >= min_btn_xmax]
 
-            is_inst_prefix = bool(re.search(r"^(INSTANZ|INSTANCE)\b", b["text"], re.IGNORECASE))
+            is_inst_prefix = bool(INSTANCE_TITLE_RE.match(b["text"]))
 
             # Check coherent left-aligned paragraph structure (4+ lines aligned on left margin).
             # Exclude lists dominated by ALL-CAPS item rewards (e.g. 'HACHE AFFÛTÉE', 'DAGUE AFFÛTÉE')
@@ -1312,7 +1414,7 @@ class LotroScreenReader:
 
         title_box, clean_title, local_levels, local_objs, local_btns, body_lines, q_id, db_title, b_is_body_first_line = best_candidate
         final_title = "" if (b_is_body_first_line and q_id is None) else (db_title or clean_title)
-        is_instance = bool(re.search(r"^(INSTANZ|INSTANCE)\b", final_title, re.IGNORECASE))
+        is_instance = bool(INSTANCE_TITLE_RE.match(final_title))
         window_type = "instance" if is_instance else "quest"
 
         # Sort and clean left-column OCR dialogue lines, preserving real paragraph breaks (\n\n)
@@ -1348,10 +1450,22 @@ class LotroScreenReader:
 
         dialog_text = "\n\n".join(paragraphs)
         if short_crop:
-            # Only trust a unique exact title and enough dialogue to distinguish
-            # stages. A partial OCR-only result must never reach the caller.
-            exact = self._exact_titles.get(lang.lower(), {}).get(normalize_text_for_matching(clean_title), ())
-            if len(exact) != 1 or len(dialog_text) < 60 or not local_levels or b_is_body_first_line:
+            if len(dialog_text) < 60 or not local_levels or b_is_body_first_line or not has_db:
+                return empty_res
+            # A clipped scan is useful only for a unique title and verified stage.
+            titles = self._exact_titles.get(lang.lower(), {})
+            norm = normalize_text_for_matching(clean_title)
+            exact = titles.get(norm, ())
+            verified_stage = None
+            if not exact and not self._ocr_on_cuda and len(norm) >= 10 and lang.lower() in self._exact_titles:
+                # Small caps often turn L into I. Require independent confirmation
+                # from the opening text and a very close title, never just one.
+                qid, title, _, _, verified_stage = self._verify_crop_opening(dialog_text, lang.lower(), player_info)
+                candidate = normalize_text_for_matching(title)
+                if qid and verified_stage and SequenceMatcher(None, norm, candidate).ratio() >= 0.90:
+                    exact = titles.get(candidate, ())
+                    final_title = title
+            if len(exact) != 1:
                 return empty_res
         db_text = None
         q_npc_id = None
@@ -1365,6 +1479,7 @@ class LotroScreenReader:
                 )
             )
             if short_crop and (not matched_db_text or matched_qid != exact[0][0]
+                                or (verified_stage and matched_text_id != verified_stage)
                                 or self._score_dialogue_match(dialog_text, matched_db_text) < 0.65):
                 return empty_res
             if matched_db_text:
@@ -1411,7 +1526,7 @@ class LotroScreenReader:
                         q_text_id = m_text_id
                 if not db_text and not final_title:
                     final_title = rescued_title
-                    if re.search(r"^(INSTANZ|INSTANCE)\b", final_title, re.IGNORECASE):
+                    if INSTANCE_TITLE_RE.match(final_title):
                         window_type = "instance"
 
         if not db_text:
@@ -1544,6 +1659,7 @@ class LotroScreenReader:
         except Exception:
             return ""
 
+    @_timed_scan_step("lookup")
     def _quick_match_title(self, title: str, lang: str = "de") -> Tuple[Optional[int], Optional[str]]:
         """Fast title lookup against in-memory quest index for scoring (~0.05ms)."""
         self._init_quest_index()
@@ -1663,6 +1779,14 @@ class LotroScreenReader:
         m = re.search(reg, ocr_text, re.IGNORECASE)
         return m.group(1).strip() if m else ""
 
+    @_timed_scan_step("lookup")
+    def _verify_crop_opening(self, dialogue, lang, player_info):
+        # Legacy databases lack the phrase index. Never run a table scan as a speculative probe.
+        conn = self._get_db_conn()
+        if conn is None or conn.execute("PRAGMA user_version").fetchone()[0] < 3:
+            return (None,) * 5
+        return self._match_dialogue_opening(dialogue, lang, player_info)
+
     def _match_dialogue_opening(self, dialogue, lang, player_info):
         """Recover the quest and stage when the title is absent or misleading."""
         missing = (None, None, None, None, None)
@@ -1743,6 +1867,7 @@ class LotroScreenReader:
         )
         return q_id, db_title, db_text
 
+    @_timed_scan_step("lookup")
     def _match_title_in_db_with_npc(
         self, title: str, target_npc: str = "", lang: str = "de", dialog_text: str = "",
         player_info: PlayerInfo = PlayerInfo()

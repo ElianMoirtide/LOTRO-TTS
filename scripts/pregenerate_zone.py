@@ -47,6 +47,7 @@ if "--online" not in sys.argv:
 from screen_reader import LotroScreenReader, PlayerInfo
 from tts_speaker import (
     LotroSpeaker,
+    normalize_engine,
     OPUS_CACHE_SUPPORTED,
     _ref_file_fingerprint,
     _write_audio_cache,
@@ -155,7 +156,7 @@ def create_lightweight_speaker(
     """Initializes LotroSpeaker metadata, voice indexes, and cache-key logic without loading any ML model."""
     sp = LotroSpeaker.__new__(LotroSpeaker)
     sp.base_dir = base_dir
-    sp.tts_engine = "qwen3" if (tts_engine or "").strip().lower().startswith("qwen") else "omnivoice"
+    sp.tts_engine = normalize_engine(tts_engine)
     sp.qwen_backend_choice = (qwen_backend or "audiocpp").strip().lower()
     sp.qwen_model_size = "1.7b" if "1.7" in str(qwen_model or "") else "0.6b"
     sp.qwen_backend = None
@@ -173,7 +174,7 @@ def create_lightweight_speaker(
     sp._cached_speed_factor = float(sp.speed) / 100.0
     sp._config_vol_mtime = None
     sp._db_local = threading.local()
-    req_dev = (device or "auto").strip().lower()
+    req_dev = "cpu" if sp.tts_engine == "piper" else (device or "auto").strip().lower()
     sp.device = "cpu" if req_dev == "cpu" else ("vulkan" if req_dev == "vulkan" else "cuda")
     sp.low_vram = req_dev in ("low-gpu", "low_gpu", "low-vram", "low_vram", "low-end", "low_end")
     sp.emit_duck_events = False
@@ -457,7 +458,7 @@ def main():
     parser.add_argument("--paragraph-pause-ms", type=int, default=int(cfg.get("paragraph_pause_ms", 550)), help="Paragraph pause in ms (default from config.json).")
     parser.add_argument("--narrator-mode", action="store_true", default=bool(cfg.get("narrator_mode", False)), help="Use narrator_voice for all dialogues.")
     parser.add_argument("--narrator-voice", type=str, default=cfg.get("narrator_voice", "man_male_1"), help="Narrator voice ID.")
-    parser.add_argument("--tts-engine", type=str, choices=["omnivoice", "qwen3"], default=str(cfg.get("tts_engine", "omnivoice")).lower().strip(), help="TTS engine.")
+    parser.add_argument("--tts-engine", type=str, choices=["omnivoice", "qwen3", "piper"], default=str(cfg.get("tts_engine", "omnivoice")).lower().strip(), help="TTS engine.")
     parser.add_argument("--qwen-backend", type=str, choices=["auto", "audiocpp", "pytorch"], default="audiocpp", help="Qwen3 backend.")
     parser.add_argument("--qwen-model", type=str, choices=["0.6b", "1.7b"], default=str(cfg.get("qwen_model", "0.6b")).lower().strip(), help="Qwen3 model size.")
     parser.add_argument("--device", type=str, default=str(cfg.get("compute_mode", "auto")).lower().strip(), help="Compute device: auto, cuda, low-gpu, vulkan, or cpu.")
@@ -522,6 +523,9 @@ def main():
             for p in listing["packs"]:
                 print(f"  {p['pack_id']:<28}  [{p['level_range']:<8}]  {p['quests']:>4} quests / {p['lines']:>5} lines  —  {p['name']}")
         return
+
+    if args.tts_engine == "piper" and lang not in ("de", "en", "fr", "es"):
+        parser.error("Piper supports DE, EN, FR and ES. Choose a matching --lang.")
 
     if not args.zone and not cat_set and not args.pack:
         print("[ERROR] Specify --zone <name>, --category <id...>, or --pack <pack_id> (or --list-zones to browse).")
@@ -704,7 +708,7 @@ def main():
             if args.json:
                 print(json.dumps(summary, ensure_ascii=False))
             else:
-                eng_desc = f"Qwen3-TTS {speaker.qwen_model_size}" if speaker.tts_engine == "qwen3" else "OmniVoice"
+                eng_desc = f"Qwen3-TTS {speaker.qwen_model_size}" if speaker.tts_engine == "qwen3" else ("Piper" if speaker.tts_engine == "piper" else "OmniVoice")
                 print(
                     f"\nPlan summary ({eng_desc} | {summary['format']} | lang={lang.upper()}):\n"
                     f"  Matched quests / rows         : {matched_quests} quests / {len(rows)} rows\n"

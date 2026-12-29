@@ -161,7 +161,7 @@ namespace LotroTtsGui
                 FontWeight = FontWeight.Bold,
                 Foreground = goldAccent
             });
-            string engLabel = opts.TtsEngine == "qwen3" ? $"Qwen3-TTS ({opts.QwenModel.ToUpperInvariant()})" : "OmniVoice";
+            string engLabel = opts.TtsEngine == "qwen3" ? $"Qwen3-TTS ({opts.QwenModel.ToUpperInvariant()})" : opts.TtsEngine == "piper" ? "Piper (CPU)" : "OmniVoice";
             hdrStack.Children.Add(new TextBlock
             {
                 Text = $"Engine: {engLabel}  |  Voice Lang: {opts.TtsLang.ToUpperInvariant()}  |  Compute: {opts.ComputeMode.ToUpperInvariant()}  |  Speed: {opts.Speed}%  |  Cache: OGG/Opus + Subtitles",

@@ -19,6 +19,11 @@ namespace LotroTtsGui
         private TextBlock lblAmdTitle = null!;
         private TextBlock lblAmdDesc = null!;
         private TextBlock lblAmdWarn = null!;
+        private readonly string language;
+        private readonly TextBlock estimate = new() { TextWrapping = TextWrapping.Wrap, FontSize = 12 };
+        private Border nvidiaCard = null!;
+        private Border amdCard = null!;
+        private Border cpuCard = null!;
         private TextBlock lblCpuDesc = null!;
         private (string name, double computeCap, bool isBlackwell, bool isNvidia, bool isAmd) detectedGpu;
 
@@ -33,14 +38,15 @@ namespace LotroTtsGui
         private readonly IBrush greenOk = new SolidColorBrush(Color.FromRgb(60, 180, 80));
         private readonly IBrush redAmd = new SolidColorBrush(Color.FromRgb(220, 75, 65));
 
-        public SetupAiDialog(string initialEngine = "omnivoice", string initialModel = "0.6b")
+        public SetupAiDialog(string initialEngine = "omnivoice", string initialModel = "0.6b", string language = "de")
         {
-            SelectedEngine = (initialEngine ?? "omnivoice").Trim().ToLowerInvariant() == "qwen3" ? "qwen3" : "omnivoice";
+            this.language = language;
+            SelectedEngine = initialEngine is "piper" or "qwen3" ? initialEngine : "omnivoice";
             SelectedModel = (initialModel ?? "0.6b").Trim().ToLowerInvariant() == "1.7b" ? "1.7b" : "0.6b";
 
             Title = "LOTRO-TTS — Setup TTS Engine & Hardware Acceleration";
             Width = 720;
-            Height = 640;
+            Height = 680;
             MinWidth = 660;
             MinHeight = 580;
             WindowStartupLocation = WindowStartupLocation.CenterOwner;
@@ -75,7 +81,7 @@ namespace LotroTtsGui
             };
             var lblSubtitle = new TextBlock
             {
-                Text = "Select your TTS engine first, then click the hardware card matching your PC:",
+                Text = "Click a hardware card to install. Estimates include first use and vary by platform and GPU.",
                 FontSize = 13,
                 Foreground = textLight,
                 Margin = new Thickness(0, 4, 0, 0)
@@ -111,9 +117,10 @@ namespace LotroTtsGui
                 ItemsSource = new[]
                 {
                     "omnivoice — OmniVoice (Highest Quality — NVIDIA / Low-End GPU / AMD ROCm / CPU)",
-                    "qwen3 — Qwen3-TTS (Fast & Lightweight — Low-End GPU / AMD & Intel Vulkan / CPU)"
+                    "qwen3 — Qwen3-TTS (Voice cloning — CUDA / Vulkan / CPU)",
+                    "piper — Piper (Older CPUs — one narrator, no voice cloning)"
                 },
-                SelectedIndex = SelectedEngine == "qwen3" ? 1 : 0
+                SelectedIndex = SelectedEngine == "piper" ? 2 : SelectedEngine == "qwen3" ? 1 : 0
             };
             engRow.Children.Add(cmbEngine);
             engineStack.Children.Add(engRow);
@@ -135,7 +142,7 @@ namespace LotroTtsGui
                 FontSize = 12.5,
                 ItemsSource = new[]
                 {
-                    "0.6b — 0.6B Base (~1.9 GB, fastest — Recommended for Low-End GPU & CPU)",
+                    "0.6b — 0.6B Base (~1.9 GB model, lower memory use)",
                     "1.7b — 1.7B Base (~2.6 GB, higher quality)"
                 },
                 SelectedIndex = SelectedModel == "1.7b" ? 1 : 0
@@ -143,10 +150,13 @@ namespace LotroTtsGui
             cmbQwenModel.SelectionChanged += (s, e) =>
             {
                 SelectedModel = cmbQwenModel.SelectedIndex == 1 ? "1.7b" : "0.6b";
+                UpdateDynamicCardLabels();
             };
             pnlQwenModel.Children.Add(cmbQwenModel);
             engineStack.Children.Add(pnlQwenModel);
 
+            estimate.Foreground = amberWarn;
+            engineStack.Children.Add(estimate);
             engineCard.Child = engineStack;
             Grid.SetRow(engineCard, 1);
             mainGrid.Children.Add(engineCard);
@@ -177,21 +187,22 @@ namespace LotroTtsGui
                 nvidiaDesc = "For GeForce RTX (2000–5000) and GTX 1600 Series.\nAutomatically detects Blackwell sm_120 (RTX 50xx) or earlier generation.";
             }
 
-            var cardNvidia = CreateOptionCard(
+            nvidiaCard = CreateOptionCard(
                 nvidiaTitle,
                 greenOk,
                 nvidiaDesc,
                 null,
                 () => SelectAndClose(selectedNvidiaMode)
             );
-            Grid.SetRow(cardNvidia, 2);
-            mainGrid.Children.Add(cardNvidia);
+            Grid.SetRow(nvidiaCard, 2);
+            mainGrid.Children.Add(nvidiaCard);
 
             // 3. AMD / Vulkan Option (adapts dynamically to OmniVoice ROCm vs Qwen3 Vulkan)
             var amdCardTuple = CreateDynamicOptionCard(
                 redAmd,
                 () => SelectAndClose(SelectedEngine == "qwen3" ? "vulkan" : "amd")
             );
+            amdCard = amdCardTuple.card;
             lblAmdTitle = amdCardTuple.title;
             lblAmdDesc = amdCardTuple.desc;
             lblAmdWarn = amdCardTuple.warn;
@@ -203,7 +214,8 @@ namespace LotroTtsGui
                 Brushes.White,
                 () => SelectAndClose("cpu")
             );
-            cpuCardTuple.title.Text = "CPU Mode (Universal Compatibility)";
+            cpuCard = cpuCardTuple.card;
+            cpuCardTuple.title.Text = "CPU Mode";
             lblCpuDesc = cpuCardTuple.desc;
             cpuCardTuple.warn.IsVisible = false;
             Grid.SetRow(cpuCardTuple.card, 4);
@@ -230,18 +242,34 @@ namespace LotroTtsGui
 
             cmbEngine.SelectionChanged += (s, e) =>
             {
-                SelectedEngine = cmbEngine.SelectedIndex == 1 ? "qwen3" : "omnivoice";
+                SelectedEngine = cmbEngine.SelectedIndex switch { 2 => "piper", 1 => "qwen3", _ => "omnivoice" };
                 pnlQwenModel.IsVisible = SelectedEngine == "qwen3";
                 UpdateDynamicCardLabels();
             };
 
             UpdateDynamicCardLabels();
-            Content = mainGrid;
+            Content = new ScrollViewer { Content = mainGrid };
         }
 
         private void UpdateDynamicCardLabels()
         {
+            bool piper = SelectedEngine == "piper";
+            nvidiaCard.IsVisible = amdCard.IsVisible = !piper;
+            cpuCard.IsVisible = true;
+            if (piper)
+            {
+                cpuCard.IsVisible = language is "de" or "en" or "fr" or "es";
+                estimate.Text = cpuCard.IsVisible
+                    ? $"Piper {language.ToUpperInvariant()} • ~0.2–0.4 GB download • Allow 2 GB free space"
+                    : "Piper supports DE, EN, FR and ES. Cancel and change the spoken language first.";
+                lblCpuDesc.Text = "Install one local narrator for all characters. No GPU or PyTorch required.\nNo voice cloning or machine translation. Run setup again to add another language.";
+                return;
+            }
             bool isQwen = SelectedEngine == "qwen3";
+            estimate.Text = isQwen
+                ? (SelectedModel == "1.7b" ? "Download ~3–5 GB • Allow 9 GB free" : "Download ~2–4 GB • Allow 8 GB free")
+                : "Download ~3–10 GB • Allow 20 GB free";
+
             if (isQwen)
             {
                 lblAmdTitle.Text = detectedGpu.isAmd
@@ -249,7 +277,7 @@ namespace LotroTtsGui
                     : "AMD / Intel GPU (Vulkan — Universal GPU Acceleration)";
                 lblAmdDesc.Text = "Works on nearly all AMD Radeon (RX 5000 / 6000 / 7000 / 9000), Intel Arc & modern integrated GPUs via Vulkan.\nFast GPU acceleration without extra driver setup!";
                 lblAmdWarn.IsVisible = false;
-                lblCpuDesc.Text = "Runs Qwen3-TTS on any CPU (Intel Core / AMD Ryzen) with low memory usage.\nRecommended with the 0.6B model for fast CPU voiceover.";
+                lblCpuDesc.Text = "Voice cloning may take minutes per sentence on older CPUs, even with 0.6B.\nTry Piper for a lightweight narrator.";
             }
             else
             {
@@ -259,7 +287,7 @@ namespace LotroTtsGui
                 lblAmdDesc.Text = "For modern Radeon RX 7000 / 9000 Series (RDNA 3/4) & Ryzen 700M / 800M APUs (780M, 890M).\nUnsupported APUs/iGPUs automatically fall back to CPU at runtime if ROCm kernels are missing.";
                 lblAmdWarn.Text = "Tip: For older AMD GPUs (RX 5000 / 6000) or Intel Arc, switch Engine above to 'Qwen3-TTS' and choose Vulkan!";
                 lblAmdWarn.IsVisible = true;
-                lblCpuDesc.Text = "Runs OmniVoice on any CPU (Intel Core, AMD Ryzen, older GPUs without ROCm).\nTip: For faster CPU performance, you can also switch Engine above to 'Qwen3-TTS' (0.6B).";
+                lblCpuDesc.Text = "GPU recommended. CPU cloning may take minutes per sentence and stall between lines.\nOn older PCs select Piper above for a lightweight narrator.";
             }
         }
 

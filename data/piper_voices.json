@@ -1,0 +1,26 @@
+{
+  "de": {
+    "voice": "de_DE-thorsten-medium",
+    "size": 63221984,
+    "sha256": "fd270eb3d1ebf91d763f8a0f949b1b1bebdfefaea18c3aaf8577dd34536e064f",
+    "config_sha256": "e5bb7410dcbbcc0be6f4544f6bc66612b315ab5cb3099ec44bb46d860bc7cca9"
+  },
+  "en": {
+    "voice": "en_US-lessac-low",
+    "size": 63201294,
+    "sha256": "f7d01dde371555732c4c314111ac79672b1a5ce2fc19266ab42178fd8df7f375",
+    "config_sha256": "45754dfdebb3b8661c3fc564713772deec6e064feeb5b4e9594857dc7305193a"
+  },
+  "es": {
+    "voice": "es_ES-sharvard-medium",
+    "size": 76753841,
+    "sha256": "234dc4cf0fdb53ccb76b9b2c4d7ef1330364762674c1b78c1b62d8608c528a54",
+    "config_sha256": "c3d92a576c2fb5ac5120c9feeb6dd09e6577a564e20c75b91981ee1ceb441a90"
+  },
+  "fr": {
+    "voice": "fr_FR-siwis-medium",
+    "size": 63221984,
+    "sha256": "b1d946fd68d0347155fa59bce0a018924abbef3c1561181db45ca463d83963ef",
+    "config_sha256": "3b3efdbcdcae930c40d8255527170ec5c87bf05e510b67f53d75fd028df40f43"
+  }
+}

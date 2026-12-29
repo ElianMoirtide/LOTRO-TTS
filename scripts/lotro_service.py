@@ -64,7 +64,7 @@ if sys.platform.startswith("win") and hasattr(os, "add_dll_directory"):
                 pass
 
 from screen_reader import LotroScreenReader, PlayerInfo
-from tts_speaker import LotroSpeaker
+from tts_speaker import LotroSpeaker, normalize_engine
 from translator import LotroTranslator
 
 logging.basicConfig(
@@ -385,6 +385,17 @@ def _key_matches_spec(key, pressed_mods: frozenset[str], req_mods: frozenset[str
     return False
 
 
+CLIENT_LANGUAGES = ("en", "de", "fr", "es")
+
+
+def resolve_client_language(configured: str, reported: str = "") -> str:
+    # LOTRO en Español translates the English client, so Lua still reports EN.
+    reported = (reported or "").strip().lower()
+    if configured == "es" and reported == "en":
+        return "es"
+    return reported if reported in CLIENT_LANGUAGES else configured
+
+
 class LotroPipelineService:
     def __init__(
         self,
@@ -420,7 +431,7 @@ class LotroPipelineService:
         self.enable_mouse = enable_mouse
         self.game_lang = game_lang.lower().strip()
         self.tts_lang = tts_lang.lower().strip()
-        self.tts_engine = "qwen3" if (tts_engine or "").strip().lower().startswith("qwen") else "omnivoice"
+        self.tts_engine = normalize_engine(tts_engine)
         self.qwen_backend = (qwen_backend or "audiocpp").strip().lower()
         self.qwen_model = "1.7b" if "1.7" in str(qwen_model or "") else "0.6b"
         self.stop_hotkey = (stop_hotkey or "pause").lower().strip()
@@ -450,6 +461,8 @@ class LotroPipelineService:
 
         # Auto-detect CUDA/ROCm/Vulkan GPU (activating Low-End GPU mode <= 6.5 GB VRAM) and verify kernel execution
         from tts_speaker import resolve_compute_profile
+        if self.tts_engine == "piper":
+            mode = "cpu"
         device, low_vram, profile_desc = resolve_compute_profile(mode)
         use_gpu_ocr = (device == "cuda") and (not low_vram)
 
@@ -473,7 +486,7 @@ class LotroPipelineService:
         self.screen_reader = LotroScreenReader(str(self.db_path), eager_init=True, use_gpu_ocr=use_gpu_ocr)
 
         mode_label = f"{device.upper()} / LOW-END GPU" if low_vram else device.upper()
-        engine_label = f"Qwen3-TTS ({self.qwen_backend}:{self.qwen_model})" if self.tts_engine == "qwen3" else "OmniVoice"
+        engine_label = f"Qwen3-TTS ({self.qwen_backend}:{self.qwen_model})" if self.tts_engine == "qwen3" else ("Piper" if self.tts_engine == "piper" else "OmniVoice")
         logger.info(f"Initializing {engine_label} Speaker on device [{mode_label}] (Voices: {self.voices_dir})")
         self.speaker = LotroSpeaker(
             str(self.voices_dir),
@@ -1608,6 +1621,10 @@ class LotroPipelineService:
                 screen_img, target_npc=target_name, lang=ocr_lang, player_info=player_info
             )
 
+            total_ms = (time.monotonic() - scan_start) * 1000
+            timings = self.screen_reader.scan_ms
+            logger.info("[PERF] OCR %.0f ms | Quest lookup %.1f ms | Other scan work %.1f ms | Scan total %.0f ms",
+                        timings["ocr"], timings["lookup"], max(0, total_ms - sum(timings.values())), total_ms)
         if self._is_canceled(expected_gen, expected_epoch, expected_item_id):
             return None
 
@@ -1619,7 +1636,7 @@ class LotroPipelineService:
             logger.warning("No dialog or quest text detected in window! (Ensure quest parchment is open and visible on screen)")
             return None
 
-        logger.info("Window: [%s] %r (OCR + lookup %.0f ms)", window_type.upper(), title, (time.monotonic() - scan_start) * 1000)
+        logger.info("Window: [%s] %r", window_type.upper(), title)
         if scan_result.get("db_text"):
             logger.info("Using full lotro.db text (%s, quest %s, text %s).", ocr_lang,
                         scan_result.get("quest_id"), scan_result.get("quest_text_id"))
@@ -1643,10 +1660,12 @@ class LotroPipelineService:
         db_target_hint = "" if matched_npc_id else target_name
         direct_text = None
         if matched_qid and active_tts_lang in ("de", "en", "fr", "es") and active_tts_lang != active_client_lang:
+            lookup_start = time.monotonic()
             direct_text = self.screen_reader.get_quest_text_by_id(
                 matched_qid, target_npc=db_target_hint, lang=active_tts_lang,
                 quest_text_id=matched_text_id, player_info=player_info
             )
+            logger.info("[PERF] Localized quest lookup %.1f ms", (time.monotonic() - lookup_start) * 1000)
             if direct_text:
                 logger.info(f"Using native '{active_tts_lang.upper()}' quest text directly from lotro.db!")
                 final_text = direct_text
@@ -1655,9 +1674,11 @@ class LotroPipelineService:
         needs_translation = (
             active_tts_lang in ("it", "nl")
             or (active_tts_lang == "es" and not direct_text and active_client_lang != "es")
-            or (active_tts_lang == "en" and not direct_text and active_client_lang in ("de", "fr"))
+            or (active_tts_lang == "en" and not direct_text and active_client_lang in ("de", "fr", "es"))
         )
-        if needs_translation:
+        if self.tts_engine == "piper" and active_tts_lang != active_client_lang and not direct_text:
+            logger.warning("Piper has no translation model. Reading the original screen text with the selected voice.")
+        elif needs_translation:
             if self._is_canceled(expected_gen, expected_epoch, expected_item_id):
                 logger.info("Dialogue trigger canceled before translation.")
                 return None
@@ -1974,11 +1995,8 @@ class LotroPipelineService:
         self._refresh_live_config()
         is_queue_mode = self.queue_mode
 
-        active_client_lang = (
-            plugin_client_lang.lower().strip()
-            if plugin_client_lang and plugin_client_lang.lower().strip() in ("en", "de", "fr")
-            else self.game_lang
-        )
+        active_client_lang = resolve_client_language(self.game_lang, plugin_client_lang)
+        self.last_detected_client_lang = active_client_lang.upper()
         active_tts_lang = self.tts_lang
         explicit_target = bool(target_name and target_name.strip())
         if not explicit_target:
@@ -2601,19 +2619,10 @@ class LotroPipelineService:
                                     continue
                                 if line.startswith("TTS|"):
                                     parts = line.split("|")
-                                    if len(parts) >= 3:
-                                        lang_code = parts[1].strip()
-                                        target_name = parts[2].strip()
-                                        self.last_detected_client_lang = lang_code
-                                        threading.Thread(
-                                            target=self.handle_trigger, args=(lang_code, target_name, self.player_info), daemon=True
-                                        ).start()
-                                    elif len(parts) == 2:
-                                        lang_code = parts[1].strip()
-                                        self.last_detected_client_lang = lang_code
-                                        threading.Thread(
-                                            target=self.handle_trigger, args=(lang_code, "", self.player_info), daemon=True
-                                        ).start()
+                                    target_name = parts[2].strip() if len(parts) >= 3 else ""
+                                    threading.Thread(
+                                        target=self.handle_trigger, args=(parts[1], target_name, self.player_info), daemon=True
+                                    ).start()
                     else:
                         self.log_identity = None
                         self.last_log_pos = 0
@@ -2718,13 +2727,17 @@ def load_or_prompt_config(base_dir: Path, force_prompt: bool = False) -> tuple[s
     """
     config_file = base_dir / "config.json"
 
-    if config_file.exists() and not force_prompt:
+    cfg = {}
+    if config_file.exists():
         try:
             if config_file.stat().st_size > 0:
-                cfg = json.loads(config_file.read_text(encoding="utf-8"))
+                loaded = json.loads(config_file.read_text(encoding="utf-8-sig"))
+                if not isinstance(loaded, dict):
+                    raise ValueError("Expected a JSON object")
+                cfg = loaded
                 game_lang = str(cfg.get("game_lang", "")).lower().strip()
                 tts_lang = str(cfg.get("tts_lang", "")).lower().strip()
-                if game_lang in ("en", "de", "fr") and tts_lang in ("en", "de", "fr", "es", "it", "nl"):
+                if not force_prompt and game_lang in CLIENT_LANGUAGES and tts_lang in (*CLIENT_LANGUAGES, "it", "nl"):
                     return game_lang, tts_lang
         except Exception as e:
             logger.warning(f"Invalid config.json ({e}), re-prompting configuration...")
@@ -2736,16 +2749,17 @@ def load_or_prompt_config(base_dir: Path, force_prompt: bool = False) -> tuple[s
     print("   [1] English (en) - Default")
     print("   [2] German (de)")
     print("   [3] French (fr)")
-    choice_client = input("Select (1-3) [Default 1]: ").strip().lower()
+    print("   [4] Spanish (es) - LOTRO en Español")
+    choice_client = input("Select (1-4) [Default 1]: ").strip().lower()
 
-    client_map = {"1": "en", "2": "de", "3": "fr", "en": "en", "de": "de", "fr": "fr"}
-    game_lang = client_map.get(choice_client, "en")
+    client_map = {str(i): lang for i, lang in enumerate(CLIENT_LANGUAGES, 1)}
+    game_lang = choice_client if choice_client in CLIENT_LANGUAGES else client_map.get(choice_client, "en")
 
     print("\n2. In which language do you want dialogue to be read aloud (TTS)?")
     print("   [1] English (en) - Native Voice")
     print("   [2] German (de) - Native Voice")
     print("   [3] French (fr) - Native Voice")
-    print("   [4] Spanish (es) - Native Quest Text via Voice Cloning")
+    print("   [4] Spanish (es) - Spanish Quest Text")
     print("   [5] Italian (it) - Translated Quest Text via Voice Cloning")
     print("   [6] Dutch (nl) - Translated Quest Text via Voice Cloning")
     choice_tts = input("Select (1-6) [Default 1]: ").strip().lower()
@@ -2768,7 +2782,8 @@ def load_or_prompt_config(base_dir: Path, force_prompt: bool = False) -> tuple[s
 
     # Save atomically to config.json so an empty 0 KB file can never be left behind
     try:
-        payload = json.dumps({"version": "v2.0-rc12", "game_lang": game_lang, "tts_lang": tts_lang}, indent=2) + "\n"
+        cfg.update({"version": "v2.0-rc13", "game_lang": game_lang, "tts_lang": tts_lang})
+        payload = json.dumps(cfg, indent=2) + "\n"
         tmp_file = config_file.with_suffix(".json.tmp")
         tmp_file.write_text(payload, encoding="utf-8")
         os.replace(str(tmp_file), str(config_file))
@@ -2797,9 +2812,9 @@ def main():
     )
     parser.add_argument(
         "--tts-engine",
-        choices=["omnivoice", "qwen3"],
+        choices=["omnivoice", "qwen3", "piper"],
         default=None,
-        help="TTS engine: omnivoice (quality) or qwen3 (fast GGUF via audio.cpp)",
+        help="TTS engine: piper (CPU narrator), omnivoice (quality) or qwen3 (fast GGUF via audio.cpp)",
     )
     parser.add_argument(
         "--qwen-backend",
@@ -2814,7 +2829,7 @@ def main():
         help="Qwen3-TTS model size (0.6b or 1.7b)",
     )
     parser.add_argument("--no-mouse", action="store_true", help="Disable middle mouse button trigger")
-    parser.add_argument("--client-lang", type=str, default=None, help="Force LOTRO game client language (en, de, fr)")
+    parser.add_argument("--client-lang", type=str.lower, choices=CLIENT_LANGUAGES, help="LOTRO screen language (es for LOTRO en Español)")
     parser.add_argument("--tts-lang", type=str, default=None, help="Force TTS speech language (en, de, fr, es, it, nl)")
     parser.add_argument("--config", action="store_true", help="Prompt for language configuration")
     parser.add_argument(
@@ -2970,12 +2985,16 @@ def main():
         if args.tts_lang:
             tts_lang = args.tts_lang.lower().strip()
 
+    if tts_engine == "piper":
+        if tts_lang not in ("de", "en", "fr", "es"):
+            parser.error("Piper supports DE, EN, FR and ES. Choose a matching --tts-lang.")
+        narrator_mode = False
     narrator_info = f" | Narrator Mode = [ENABLED: {narrator_voice}]" if narrator_mode else " | Narrator Mode = [DISABLED]"
     queue_info = " | Queue Mode = [ENABLED]" if queue_mode else " | Queue Mode = [DISABLED]"
     idle_info = " | Idle Pre-Gen = [ENABLED]" if idle_pregen else ""
     replay_info = f" | Replay Hotkey = [{replay_hotkey.upper()}]" if replay_hotkey and replay_hotkey not in ("none", "off", "disabled") else ""
     skip_info = f" | Skip Hotkey = [{skip_hotkey.upper()}]" if skip_hotkey and skip_hotkey not in ("none", "off", "disabled") else ""
-    engine_tag = f"Qwen3-TTS ({qwen_model.upper()})" if tts_engine == "qwen3" else "OmniVoice"
+    engine_tag = f"Qwen3-TTS ({qwen_model.upper()})" if tts_engine == "qwen3" else ("Piper" if tts_engine == "piper" else "OmniVoice")
     logger.info(
         f"Active Settings: Engine = [{engine_tag}] | Game Client = [{game_lang.upper()}] | TTS Speech = [{tts_lang.upper()}] | Stop Hotkey = [{stop_hotkey.upper()}]{replay_info}{skip_info} | Volume = [{volume}%] | Speed = [{speed}%]{queue_info}{narrator_info}{idle_info}"
     )

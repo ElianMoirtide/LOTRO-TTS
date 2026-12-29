@@ -4,17 +4,12 @@
 LOTRO-TTS Setup Script
 1. Enables site-packages for embedded Python by activating 'import site' in *._pth.
 2. Installs pip into embedded Python if not present (via get-pip.py).
-3. Installs PyTorch (GPU / CUDA 12.6 or CPU).
-4. Installs OmniVoice (k2-fsa/OmniVoice) and all required AI/Audio dependencies:
-   - omnivoice
-   - openai-whisper
-   - soundfile
-   - scipy
-   - librosa
-   - transformers
+3. Installs the selected engine and shared audio / OCR packages.
+4. For Piper, downloads and verifies only the selected narrator.
 """
 
 import argparse
+import hashlib
 import os
 import re
 import shutil
@@ -287,7 +282,7 @@ def install_pip():
     get_pip_url = "https://bootstrap.pypa.io/get-pip.py"
     get_pip_dir = WIN64_DIR if sys.platform.startswith("win") else LINUX64_DIR
     get_pip_path = get_pip_dir / "get-pip.py"
-    urllib.request.urlretrieve(get_pip_url, str(get_pip_path))
+    download_file(get_pip_url, get_pip_path)
 
     print("Installing pip into embedded Python...")
     subprocess.run([str(PYTHON_EXE), str(get_pip_path), "--no-warn-script-location"], check=True)
@@ -728,36 +723,10 @@ def install_qwen3_audiocpp(mode: str, model_size: str):
         print("========================================================", flush=True)
         download_file(gguf_url, gguf_dest, gguf_name)
 
-    core_packages = [
-        "soundfile",
-        "sounddevice",
-        "imageio-ffmpeg",
-        "scipy",
-        "numpy",
-        "rapidocr_onnxruntime",
-        "mss",
-        "psutil",
-        "pynput",
-        "Pillow",
-    ]
-    if sys.platform.startswith("linux"):
-        core_packages.append("jeepney")
-
-    pip_env = linux_pip_build_env()
-    print("\n========================================================", flush=True)
-    print("Installing Lightweight Python Audio & OCR Dependencies:", flush=True)
-    print(f"  {', '.join(core_packages)}", flush=True)
-    print("========================================================", flush=True)
-    subprocess.run(
-        [
-            str(PYTHON_EXE), "-m", "pip", "install",
-            "--upgrade", "--no-input", "--disable-pip-version-check", "--no-warn-script-location",
-        ] + core_packages,
-        check=True,
-        env=pip_env,
-    )
+    install_audio_dependencies(["imageio-ffmpeg"], upgrade=True)
 
     if cuda_tag:
+        pip_env = linux_pip_build_env()
         print(f"\nConfiguring ONNX Runtime GPU for {cuda_tag.upper()} (no PyTorch required)...", flush=True)
         ort_pkg = "onnxruntime-gpu" if cuda_tag == "cu130" else "onnxruntime-gpu==1.20.0"
         subprocess.run(
@@ -808,15 +777,85 @@ def install_qwen3_audiocpp(mode: str, model_size: str):
     subprocess.run([str(PYTHON_EXE), "-c", verify_code], cwd=str(BASE_DIR), check=True)
 
 
+def install_audio_dependencies(extra, *, upgrade=False):
+    upgrade_args = ["--upgrade"] if upgrade else []
+    core_packages = [
+        "soundfile",
+        "sounddevice",
+        "scipy",
+        "numpy",
+        "rapidocr_onnxruntime",
+        "mss",
+        "psutil",
+        "pynput",
+        "Pillow",
+    ]
+    core_packages.extend(extra)
+    if sys.platform.startswith("linux"):
+        core_packages.append("jeepney")
+
+    pip_env = linux_pip_build_env()
+    print("\n========================================================", flush=True)
+    print("Installing Lightweight Python Audio & OCR Dependencies:", flush=True)
+    print(f"  {', '.join(core_packages)}", flush=True)
+    print("========================================================", flush=True)
+    subprocess.run(
+        [
+            str(PYTHON_EXE), "-m", "pip", "install",
+            *upgrade_args, "--no-input", "--disable-pip-version-check", "--no-warn-script-location",
+        ] + core_packages,
+        check=True,
+        env=pip_env,
+    )
+
+
+def install_piper(lang):
+    sys.path.insert(0, str(BASE_DIR / "scripts"))
+    from piper_backend import voice_spec
+    spec = voice_spec(BASE_DIR, lang)
+    voice = spec["voice"]
+    locale, name, quality = voice.split("-")
+    revision = "b35e8d70c72a6e090b48d2886a80bce91d8a9593"
+    url = f"https://huggingface.co/rhasspy/piper-voices/resolve/{revision}/{lang}/{locale}/{name}/{quality}"
+    folder = BASE_DIR / "models" / "piper"
+    install_audio_dependencies(["piper-tts==1.9.3"])
+
+    def checksum(path):
+        with path.open("rb") as stream:
+            return hashlib.file_digest(stream, "sha256").hexdigest()
+
+    for suffix, key in [(".onnx.json", "config_sha256"), (".onnx", "sha256")]:
+        dest = folder / (voice + suffix)
+        if dest.is_file() and checksum(dest) == spec[key]:
+            continue
+        pending = dest.with_name(dest.name + ".download")
+        download_file(f"{url}/{dest.name}", pending, dest.name)
+        if checksum(pending) != spec[key]:
+            pending.unlink()
+            raise RuntimeError(f"Invalid Piper download: {dest.name}. Please retry Setup TTS.")
+        pending.replace(dest)
+    card = folder / (voice + ".MODEL_CARD")
+    if not card.is_file():
+        download_file(f"{url}/MODEL_CARD", card)
+    verify = (
+        "import sys, threading, rapidocr_onnxruntime, soundfile, sounddevice; "
+        "sys.path.insert(0, 'scripts'); from pathlib import Path; from piper_backend import PiperBackend; "
+        f"speaker = PiperBackend(Path.cwd(), {lang!r}); "
+        "assert speaker.synthesize('Test.', 1.0, threading.Event()).size > 0"
+    )
+    subprocess.run([str(PYTHON_EXE), "-c", verify], cwd=BASE_DIR, check=True)
+
+
 def main():
-    ensure_linux_python()
+    # Applies to get-pip, pip and its build subprocesses, never to the user's other projects.
+    os.environ["PIP_NO_CACHE_DIR"] = "1"
 
     parser = argparse.ArgumentParser(description="LOTRO-TTS Setup")
     parser.add_argument(
         "--engine",
-        choices=["omnivoice", "qwen3"],
+        choices=["omnivoice", "qwen3", "piper"],
         default="omnivoice",
-        help="TTS engine to install: omnivoice (default, quality PyTorch) or qwen3 (fast lightweight audio.cpp GGUF)",
+        help="TTS engine to install: omnivoice (default, quality PyTorch), qwen3 (audio.cpp GGUF), or piper (CPU narrator)",
     )
     parser.add_argument(
         "--model",
@@ -830,22 +869,34 @@ def main():
         default="auto",
         help="Compute mode: auto, nvidia, cu130, cu126, amd, vulkan (Qwen3), or cpu"
     )
+    parser.add_argument("--lang", choices=["de", "en", "fr", "es"], default="de", help="Piper voice language")
     args = parser.parse_args()
 
     print("=" * 60)
     print("LOTRO-TTS Audio & TTS Environment Setup")
-    if args.engine == "qwen3":
+    if args.engine == "piper":
+        print(f"Engine: Piper | CPU narrator | {args.lang.upper()}")
+        print("Estimated download 0.2-0.4 GB. Allow 2 GB free. No voice cloning or machine translation.")
+    elif args.engine == "qwen3":
         print(f"Engine: QWEN3-TTS (audio.cpp) | Model: {args.model.upper()} | Mode: {args.mode.upper()}")
+        print("Estimated download 3-5 GB. Allow 9 GB free." if args.model == "1.7b"
+              else "Estimated download 2-4 GB. Allow 8 GB free.")
     else:
         print(f"Engine: OMNIVOICE | Target Mode: {args.mode.upper()}")
-    print("=" * 60)
+        print("Estimated download 3-10 GB including first use. Allow 20 GB free.")
+    if args.engine != "piper" and args.mode in ("auto", "cpu"):
+        print("CPU cloning can take minutes per sentence. For older CPUs try --engine piper --lang de.")
+    print("=" * 60, flush=True)
 
+    ensure_linux_python()
     SETUP_MARKER.parent.mkdir(parents=True, exist_ok=True)
     SETUP_MARKER.write_text("incomplete\n", encoding="utf-8")
 
     enable_site_packages()
     install_pip()
-    if args.engine == "qwen3":
+    if args.engine == "piper":
+        install_piper(args.lang)
+    elif args.engine == "qwen3":
         install_qwen3_audiocpp(args.mode, args.model)
     else:
         install_packages(args.mode)

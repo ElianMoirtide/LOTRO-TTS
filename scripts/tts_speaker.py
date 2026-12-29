@@ -1,8 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 Production LOTRO-TTS Speaker Engine
-Uses local OmniVoice Zero-Shot Voice Cloning on NVIDIA RTX GPU.
-Clones speech dynamically from authentic LOTRO reference audio files in voices/{lang}/{category}/.
+Supports OmniVoice and Qwen3 voice cloning, or a single Piper CPU narrator.
 """
 import os
 import re
@@ -21,10 +20,20 @@ from pathlib import Path
 import warnings
 import numpy as np
 import soundfile as sf
-try:
-    import torch
-except ImportError:
-    torch = None
+
+# Piper must also work in a shared installation with an incompatible torch build.
+torch = None
+
+
+def _load_torch():
+    global torch
+    if torch is None:
+        try:
+            import torch
+        except ImportError:
+            pass
+    return torch
+
 
 # Suppress noisy HuggingFace Hub unauthenticated warnings and verbose HTTP logs
 os.environ["HF_HUB_VERBOSITY"] = "error"
@@ -93,11 +102,12 @@ except ImportError:
 SPEAKER_ENGINE_VERSION = "v8"
 WAV_CACHE_VERSION = "v18"
 QWEN_ENGINE_VERSION = "qwen3_v2"
+PIPER_WAV_CACHE_VERSION = "piper_v1"
 QWEN_WAV_CACHE_VERSION = "qwen3_v11"
 
 _REF_HASH_CACHE: dict[tuple[str, int, int], str] = {}
 _REF_HASH_LOCK = threading.Lock()
-_CACHE_MANAGED_NAME_RE = re.compile(r"^(?:v\d+_|qwen3_v\d+_|[0-9a-f]{32}\.)", re.IGNORECASE)
+_CACHE_MANAGED_NAME_RE = re.compile(r"^(?:v\d+_|qwen3_v\d+_|piper_v\d+_|[0-9a-f]{32}\.)", re.IGNORECASE)
 
 
 def _ref_file_fingerprint(path: Path) -> str:
@@ -134,7 +144,7 @@ def _ref_file_fingerprint(path: Path) -> str:
 def get_cache_stats(base_dir: Path) -> dict:
     """Inspects cache/audio, cache/subtitles, cache/sentence_chunks, and cache/prompts for current vs outdated size."""
     base_dir = Path(base_dir)
-    active_audio_prefixes = (f"{WAV_CACHE_VERSION}_", f"{QWEN_WAV_CACHE_VERSION}_")
+    active_audio_prefixes = (f"{WAV_CACHE_VERSION}_", f"{QWEN_WAV_CACHE_VERSION}_", f"{PIPER_WAV_CACHE_VERSION}_")
     active_prompt_prefixes = (f"{SPEAKER_ENGINE_VERSION}_", f"{QWEN_ENGINE_VERSION}_")
 
     stats = {
@@ -186,7 +196,7 @@ def cleanup_cache(base_dir: Path, mode: str = "outdated") -> dict:
     """
     base_dir = Path(base_dir)
     mode = (mode or "outdated").strip().lower()
-    active_audio_prefixes = (f"{WAV_CACHE_VERSION}_", f"{QWEN_WAV_CACHE_VERSION}_")
+    active_audio_prefixes = (f"{WAV_CACHE_VERSION}_", f"{QWEN_WAV_CACHE_VERSION}_", f"{PIPER_WAV_CACHE_VERSION}_")
     active_prompt_prefixes = (f"{SPEAKER_ENGINE_VERSION}_", f"{QWEN_ENGINE_VERSION}_")
 
     removed_files = 0
@@ -854,6 +864,13 @@ def _probe_nvidia_smi() -> tuple[str, int]:
     return "", 0
 
 
+def normalize_engine(engine):
+    name = (engine or "").strip().lower()
+    if name.startswith("qwen"):
+        return "qwen3"
+    return "piper" if name == "piper" else "omnivoice"
+
+
 def resolve_compute_profile(
     requested_device=None,
     low_vram_threshold_bytes: int = LOW_VRAM_THRESHOLD_BYTES,
@@ -865,7 +882,7 @@ def resolve_compute_profile(
     if mode == "vulkan":
         return ("vulkan", False, "Vulkan GPU (AMD / Intel / universal — manual)")
 
-    if torch is not None and torch.cuda.is_available():
+    if _load_torch() is not None and torch.cuda.is_available():
         try:
             t = torch.randn(4, 4, device="cuda")
             _ = t @ t
@@ -1232,7 +1249,7 @@ class LotroSpeaker:
         qwen_model: str = "0.6b",
     ):
         self.base_dir = Path(__file__).resolve().parent.parent
-        self.tts_engine = "qwen3" if (tts_engine or "").strip().lower().startswith("qwen") else "omnivoice"
+        self.tts_engine = normalize_engine(tts_engine)
         self.qwen_backend_choice = normalize_backend_choice(qwen_backend)
         self.qwen_model_size = normalize_model_size(qwen_model)
         self.qwen_backend = None
@@ -1259,7 +1276,7 @@ class LotroSpeaker:
             self._config_vol_mtime = None
         self._db_local = threading.local()
 
-        resolved_device, detected_low_vram, profile_desc = resolve_compute_profile(device)
+        resolved_device, detected_low_vram, profile_desc = resolve_compute_profile("cpu" if self.tts_engine == "piper" else device)
         self.device = resolved_device
         self.low_vram = (bool(low_vram) if low_vram is not None else detected_low_vram) and (self.device == "cuda")
 
@@ -1274,7 +1291,11 @@ class LotroSpeaker:
         # Initialize persistent warm audio stream (0ms start delay)
         self._warm_player = WarmAudioPlayer(sample_rate=24000)
 
-        if getattr(self, "tts_engine", "omnivoice") == "qwen3":
+        if self.tts_engine == "piper":
+            from piper_backend import PiperBackend
+            self.piper_backend = PiperBackend(self.base_dir, self.active_lang or "de")
+            print(f"Piper CPU narrator ready: {self.piper_backend.name}")
+        elif self.tts_engine == "qwen3":
             if create_qwen3_backend is None:
                 raise RuntimeError("qwen3_backend.py not found in scripts/.")
             print(
@@ -1311,7 +1332,7 @@ class LotroSpeaker:
                     self.omnivoice_acpp = None
 
             if self.omnivoice_acpp is None:
-                if torch is None:
+                if _load_torch() is None:
                     raise RuntimeError("PyTorch is not installed. Run 'Setup AI Environment' for OmniVoice or switch to Qwen3-TTS.")
                 try:
                     from omnivoice import OmniVoice
@@ -1392,12 +1413,12 @@ class LotroSpeaker:
         self._pronunciation_mtimes = None
         self._pronunciation_compiled = {}
 
-        # Load voice indexes for all supported native voice libraries (de, en, fr)
+        # Piper has a fixed narrator and needs no NPC reference voice indexes.
         self.indices = {}
         self.by_voice_id = {}
         self.by_npc_name = {}
         self.by_primary_npc_name = {}
-        for lang in ["de", "en", "fr"]:
+        for lang in (() if self.tts_engine == "piper" else ("de", "en", "fr")):
             idx_file = self.voices_dir / lang / "voice_index.json"
             if idx_file.exists():
                 with open(idx_file, "r", encoding="utf-8") as f:
@@ -1447,7 +1468,8 @@ class LotroSpeaker:
 
         # Warm up OmniVoice with a silent mini-generation to initialize CUDA kernels & VRAM allocations,
         # and pre-cache default narrator voice prompts so quest dialogues start with 0ms prompt latency.
-        self._warmup_engine()
+        if self.tts_engine != "piper":
+            self._warmup_engine()
 
     def _get_target_voice_libraries(self) -> list[str]:
         """Determines which voice libraries to pre-warm based on active_lang."""
@@ -1857,6 +1879,9 @@ class LotroSpeaker:
 
     def select_voice_template(self, category, lang="de", seed_key=None, preferred_voice_id=None, is_custom_voice=False):
         """Selects reference audio and sidecar transcript for cloning (prioritizing 1:1 NPC voice when available)."""
+        if self.tts_engine == "piper":
+            from piper_backend import voice_template
+            return voice_template(self.base_dir, lang)
         # For languages without authentic LOTRO audio samples (e.g. Spanish 'es', Italian 'it', Dutch 'nl'),
         # use the authentic English reference audio pool for cross-lingual zero-shot cloning.
         ref_lang = lang if lang in self.indices and self.indices[lang] else "en"
@@ -2360,6 +2385,15 @@ class LotroSpeaker:
         guarded by a sub-ms CPU acoustic envelope & vowel-drone check with 1 fast fallback retry.
         """
         stop_ev = cancel_event if cancel_event is not None else self._active_stop_event
+        if getattr(self, "tts_engine", "") == "piper":
+            if lang != self.piper_backend.lang:
+                raise ValueError(f"Restart the service with the Piper {lang.upper()} voice.")
+            speed = self._speech_settings[0] if self._speech_settings else self._get_speed_factor()
+            wav = self.piper_backend.synthesize(text_chunk, speed, stop_ev)
+            return self._clean_generated_chunk(
+                wav, pause_s=self._chunk_pause_sec(text_chunk, is_paragraph_end),
+                voice=voice_id, append_pause=append_pause,
+            )
         if getattr(self, "tts_engine", "omnivoice") == "qwen3" and getattr(self, "qwen_backend", None) is not None:
             prompt, _ = self._get_voice_prompt_and_duration(voice_id, ref_lang, ref_audio, ref_text)
             speed = self._speech_settings[0] if self._speech_settings else self._get_speed_factor()
@@ -2471,7 +2505,7 @@ class LotroSpeaker:
                 if ok:
                     break
         else:
-            with torch.inference_mode():
+            with _load_torch().inference_mode():
                 for attempt, cur_steps in enumerate((num_step, num_step + 4)):
                     if attempt > 0 and stop_ev.is_set():
                         break
@@ -2665,6 +2699,8 @@ class LotroSpeaker:
                     bname = "audiocpp"
                 msize = getattr(self, "qwen_model_size", "0.6b")
             return f"{QWEN_WAV_CACHE_VERSION}_{bname}_{msize}"
+        if getattr(self, "tts_engine", "") == "piper":
+            return PIPER_WAV_CACHE_VERSION
         return WAV_CACHE_VERSION
 
     @staticmethod
@@ -2744,7 +2780,8 @@ class LotroSpeaker:
         # Mixed narration: detect on clean display_text so display & TTS chunks always stay 1:1 aligned
         mix_plan = None
         if (
-            getattr(self, "mixed_narration", True)
+            getattr(self, "tts_engine", "") != "piper"
+            and getattr(self, "mixed_narration", True)
             and not use_narrator_mode
             and category != "narrator"
         ):
@@ -3199,7 +3236,7 @@ class LotroSpeaker:
                     sub_file = plan["sub_file"]
 
                     try:
-                        rel_ref_audio = ref_audio.relative_to(self.voices_dir).as_posix()
+                        rel_ref_audio = "" if self.tts_engine == "piper" else ref_audio.relative_to(self.voices_dir).as_posix()
                     except ValueError:
                         rel_ref_audio = ref_audio.name
                     meta_payload = {
@@ -3281,7 +3318,7 @@ class LotroSpeaker:
                         print(f"[{lang.upper()}] [NARRATOR MODE] Speaking for '{npc_name}' using narrator voice '{voice_id}'...")
                     else:
                         print(f"[{lang.upper()}] Speaking for '{npc_name}' as {category} using template {voice_id}...")
-                    print(f"  Reference audio: {ref_audio.name}")
+                    print(f"  Piper voice: {voice_id}" if self.tts_engine == "piper" else f"  Reference audio: {ref_audio.name}")
 
                     if self._active_stop_event.is_set():
                         return None
@@ -4150,7 +4187,7 @@ if __name__ == "__main__":
     parser.add_argument("--speed", type=int, default=100, help="Speech speed percentage (75-135, default: 100)")
     parser.add_argument("--paragraph-pause-ms", type=int, default=550, help="Pause between paragraphs in milliseconds (0-3000, default: 550)")
     parser.add_argument("--device", type=str, choices=["auto", "cuda", "low-gpu", "low_vram", "vulkan", "cpu"], default=None, help="Compute mode (default: auto-detect)")
-    parser.add_argument("--tts-engine", type=str, choices=["omnivoice", "qwen3"], default="omnivoice", help="TTS engine: omnivoice (quality) or qwen3 (fast GGUF)")
+    parser.add_argument("--tts-engine", type=str, choices=["omnivoice", "qwen3", "piper"], default="omnivoice", help="TTS engine: piper (CPU narrator), omnivoice (quality) or qwen3 (fast GGUF)")
     parser.add_argument("--qwen-backend", type=str, choices=["auto", "audiocpp", "pytorch"], default="audiocpp", help="Qwen3-TTS backend (default: audiocpp)")
     parser.add_argument("--qwen-model", type=str, choices=["0.6b", "1.7b"], default="0.6b", help="Qwen3-TTS model size (default: 0.6b)")
     parser.add_argument("--emit-voice-meta", action="store_true", help="Emit [VOICE_META] JSON line for GUI report integration")

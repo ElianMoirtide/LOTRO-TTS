@@ -9,6 +9,9 @@ echo "========================================================"
 echo "LOTRO-TTS Audio & AI Environment Setup (Linux)"
 echo "========================================================"
 
+echo "OmniVoice: ~3-10 GB download including first use, allow 20 GB free."
+echo "CPU voice cloning can take minutes per sentence. Try Piper on older PCs."
+echo "Piper: ~0.2-0.4 GB download, allow 2 GB free. One voice per language."
 LINUX_PY="python/linux64/bin/python3"
 
 # 1. Download portable standalone Python for Linux if not present
@@ -50,10 +53,13 @@ echo "Please select the compute mode for AI voices:"
 echo "  [1] Auto-Detect (Recommended - NVIDIA CUDA / AMD ROCm / CPU)"
 echo "  [2] NVIDIA GPU (GeForce RTX / GTX with CUDA)"
 echo "  [3] AMD GPU (ROCm - Radeon RX 7000/9000 & newer RDNA GPUs)"
-echo "  [4] CPU (CPU-only / Universal compatibility for all Linux PCs & Steam Deck)"
+echo "  [4] OmniVoice CPU"
+echo "  [5] Piper CPU narrator without cloning"
 echo ""
 
-read -rp "Your choice (1, 2, 3 or 4, Default: 1): " CHOICE
+ENGINE=omnivoice
+VOICE_LANG=de
+read -rp "Your choice (1-5, Default: 1): " CHOICE
 case "$CHOICE" in
     2)
         MODE="nvidia"
@@ -64,6 +70,11 @@ case "$CHOICE" in
     4)
         MODE="cpu"
         ;;
+    5)
+        ENGINE=piper
+        MODE=cpu
+        read -rp "Piper language (de/en/fr/es, Default: de): " VOICE_LANG
+        ;;
     *)
         MODE="auto"
         ;;
@@ -72,7 +83,7 @@ esac
 echo ""
 echo "Selected mode: $MODE"
 echo "========================================================"
-"$LINUX_PY" "scripts/setup_tts.py" --mode "$MODE"
+"$LINUX_PY" "scripts/setup_tts.py" --engine "$ENGINE" --mode "$MODE" --lang "${VOICE_LANG:-de}"
 
 echo ""
 echo "========================================================"

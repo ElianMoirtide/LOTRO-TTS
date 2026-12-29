@@ -48,6 +48,7 @@ SUPPORTED_TRANSLATION_MODELS = {
     "fr_es": "Helsinki-NLP/opus-mt-fr-es",
     "de_en": "Helsinki-NLP/opus-mt-de-en",
     "fr_en": "Helsinki-NLP/opus-mt-fr-en",
+    "es_en": "Helsinki-NLP/opus-mt-es-en",
 }
 
 
@@ -117,7 +118,7 @@ class LotroTranslator:
         if not chain:
             return
 
-        # When client is German or French, lotro.db quest matching prefers clean English text
+        # With a non-English client, lotro.db quest matching prefers clean English text
         # for translation; preload en_<target> too if not already in chain!
         en_key = f"en_{target_lang}"
         if src_lang != "en" and target_lang in ("nl", "it", "es") and en_key in SUPPORTED_TRANSLATION_MODELS and en_key not in chain:
