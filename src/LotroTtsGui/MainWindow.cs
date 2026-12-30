@@ -23,8 +23,8 @@ namespace LotroTtsGui
 {
     public class MainWindow : Window
     {
-        private const int RequiredQuestSchema = 3;
-        public const string AppVersion = "v2.0-rc13";
+        private const int RequiredQuestSchema = 4;
+        public const string AppVersion = "v2.0-rc14";
 
         private readonly string baseDir;
         private string pythonExe;
@@ -2168,7 +2168,7 @@ namespace LotroTtsGui
                 Ready = ready,
                 SizeMb = sizeMb,
                 Status = schemaChanged ? "schema_outdated" : fallbackStatus,
-                NeedsRebuild = !ready || schemaChanged,
+                NeedsRebuild = !ready || schemaChanged || isLegacyHeader,
                 UpdateRecommended = !ready || schemaChanged || isLegacyHeader || sourcesNewer,
                 SchemaVersion = headerUserVersion >= 0 ? headerUserVersion : null,
                 BuiltAppVersion = fallbackBuilt,
@@ -2758,6 +2758,15 @@ namespace LotroTtsGui
             bool needsSetup = !aiReady || !ffmpegReady;
             bool needsDb = dbMissingOrBroken || dbOutdated || hasRemoteDataUpdates;
             bool needsPlugin = !pluginInstalled || pluginOutdated;
+
+            // Migrate on Start when no other installation or download needs a decision.
+            if (!needsSetup && !needsPlugin && !hasRemoteDataUpdates && currentDbStatus.NeedsRebuild
+                && currentDbStatus.SchemaVersion is >= 0 and < RequiredQuestSchema)
+            {
+                AppendLog("Upgrading the quest database to include all quest givers...", goldAccent);
+                RunSequentialTasksAndStartService(null, null, null, true);
+                return;
+            }
 
             if (needsSetup || needsDb || needsPlugin)
             {

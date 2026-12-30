@@ -23,6 +23,11 @@ from dataclasses import dataclass
 from typing import Optional, Tuple, Dict, Any, List, Set
 
 
+def _words(text):
+    folded = unicodedata.normalize("NFKD", text.casefold())
+    return re.findall(r"\w+", re.sub(r"[\u0300-\u036f]", "", folded))
+
+
 def opening_keys(text, *, scanning=False):
     """Index spaced four-word phrases, probe every offset to tolerate missing words.
 
@@ -30,8 +35,7 @@ def opening_keys(text, *, scanning=False):
     name or a gender variant cannot shift every subsequent phrase out of reach.
     """
     head = re.sub(r"\$\{[^}]*\}", " ", text[:512])
-    folded = unicodedata.normalize("NFKD", head.casefold())
-    words = re.findall(r"\w+", re.sub(r"[\u0300-\u036f]", "", folded))
+    words = _words(head)
     for i in range(0, min(len(words) - 3, 40 if scanning else 24), 1 if scanning else 4):
         yield zlib.crc32(" ".join(words[i:i + 4]).encode())
 
@@ -280,6 +284,17 @@ class PlayerInfo:
     race: str = ""
     gender: str = ""
     player_class: str = ""
+
+
+@dataclass(frozen=True)
+class _QuestDialogue:
+    quest_id: int
+    title: str
+    text_id: str
+    kind: str
+    npc_id: Optional[int]
+    text: str
+    names: Tuple[str, ...]
 
 
 def _timed_scan_step(field):
@@ -1250,6 +1265,11 @@ class LotroScreenReader:
                 right_split_x = (tx + half_w * 0.18) if require_anchors else (w * 0.58)
 
             body_left_est = (b["x_min"] - max(35.0, b["h"] * 1.8)) if (b_is_body_first_line and require_anchors) else (win_left_est - 20.0)
+            if local_levels and local_objs and not b_is_body_first_line:
+                # Large UI scales can put the left margin beyond the screen-based
+                # estimate. Use the actual column divider and header font size.
+                column_width = max(a["h"] for a in local_levels + local_objs) * 24
+                body_left_est = min(body_left_est, max(0, right_split_x - column_width))
             body_lines = [
                 ln for ln in non_ctrl_boxes
                 if (b_is_body_first_line or ln is not b)
@@ -1859,6 +1879,65 @@ class LotroScreenReader:
             print(f"[LotroScreenReader] Dialogue fallback error: {e}", file=sys.stderr)
             return missing
 
+    def _choose_quest_dialogue(
+        self, candidates: List[_QuestDialogue], dialogue: str, target: str
+    ) -> Optional[_QuestDialogue]:
+        """Resolve competing givers without using XML order as a tie-breaker."""
+        visible = _words(dialogue[:1024])
+        complete = []
+        openings = []
+        for candidate in candidates:
+            if len(visible) < 3:
+                break
+            # A character's name can differ by one OCR glyph. It carries no
+            # evidence about the speaker, so count only literal opening words.
+            words = _words(candidate.text[:1024].replace("${PLAYER}", " playerplaceholder "))
+            matched = literal = 0
+            for seen, expected in zip(visible, words):
+                if expected != "playerplaceholder":
+                    if seen != expected:
+                        break
+                    literal += 1
+                matched += 1
+            if literal >= 3 and matched == len(visible):
+                complete.append(candidate)
+            elif literal >= 4:
+                openings.append(candidate)
+
+        if complete or openings:
+            candidates = complete or openings
+            if len(candidates) == 1:
+                return candidates[0]
+
+        # If every visible word matches several rows, their unseen endings
+        # cannot distinguish them. A fuzzy score would favor the shortest row.
+        if not complete and len(visible) >= 4:
+            # Later wording distinguishes common greetings. Compare visible
+            # four-word runs too, even beyond the fuzzy scorer's first 140 chars.
+            phrases = set(zip(visible, visible[1:], visible[2:], visible[3:]))
+            scores = []
+            for candidate in candidates:
+                body = candidate.text
+                words = _words(re.sub(r"\$\{[^}]*\}", " ", body[:1024]))
+                overlap = len(phrases.intersection(zip(words, words[1:], words[2:], words[3:])))
+                score = self._score_dialogue_match(dialogue, body) + overlap / max(4, len(phrases))
+                scores.append((score, candidate))
+            best = max(score for score, _ in scores)
+            if best >= 0.50:
+                candidates = [c for score, c in scores if best - score < 0.08]
+                if len(candidates) == 1:
+                    return candidates[0]
+
+        # A stale or partial target must not overrule an unambiguous reading.
+        # For a title-only scan, prefer the targeted giver to a later stage.
+        if target:
+            matches = [c for c in candidates if any(normalize_text_for_matching(n) == target for n in c.names)]
+            givers = [c for c in matches if c.kind == "bestower"]
+            options = givers or matches
+            if len(options) == 1:
+                return options[0]
+        return None
+
     def _match_title_in_db(
         self, title: str, target_npc: str = "", lang: str = "de", dialog_text: str = ""
     ) -> Tuple[Optional[int], Optional[str], Optional[str]]:
@@ -2004,7 +2083,7 @@ class LotroScreenReader:
             cur = conn.cursor()
             text_col = f"text_{lang_clean}"
 
-            ranked = []
+            candidates = []
             norm_target = normalize_text_for_matching(target_npc)
             for qid, raw_t in candidate_matches:
                 cur.execute(
@@ -2018,21 +2097,28 @@ class LotroScreenReader:
                     """,
                     (qid,),
                 )
-                rows = cur.fetchall()
-                for row in rows:
-                    text = row[3] or row[4]
-                    if not text:
-                        continue
-                    score = self._score_dialogue_match(
-                        dialog_text, text, target_npc=target_npc,
-                        candidate_npc_names=row[5:9], text_type=row[1],
-                    ) if dialog_text else 0
-                    names = [normalize_text_for_matching(n) for n in row[5:9] if n]
-                    target = bool(norm_target and any(n and (norm_target in n or n in norm_target) for n in names))
-                    priority = {"bestower": 3, "dialog": 2, "description": 1}[row[1]]
-                    ranked.append((score, target, priority, qid, raw_t, row))
+                for tid, kind, npc, localized, english, *names in cur:
+                    if localized or english:
+                        candidates.append(_QuestDialogue(
+                            qid, raw_t, tid, kind, npc, localized or english, tuple(n for n in names if n)
+                        ))
 
-            if ranked:
+            if sum(c.kind == "bestower" for c in candidates) > 1:
+                selected = self._choose_quest_dialogue(candidates, dialog_text, norm_target)
+                if selected is None:
+                    return None, None, None, None, None
+            elif candidates:
+                ranked = []
+                for candidate in candidates:
+                    score = self._score_dialogue_match(
+                        dialog_text, candidate.text, target_npc=target_npc,
+                        candidate_npc_names=candidate.names, text_type=candidate.kind,
+                    ) if dialog_text else 0
+                    names = [normalize_text_for_matching(n) for n in candidate.names]
+                    target = bool(norm_target and any(n and (norm_target in n or n in norm_target) for n in names))
+                    priority = {"bestower": 3, "dialog": 2, "description": 1}[candidate.kind]
+                    ranked.append((score, target, priority, candidate))
+
                 # Compare ALL quests before applying any NPC or text-type fallback.
                 match = max(ranked, key=lambda x: x[:3])
                 if match[0] < 0.35:
@@ -2044,11 +2130,13 @@ class LotroScreenReader:
                     if len(candidate_matches) > 1 and len(dialog_text.strip()) >= 40:
                         return None, None, None, None, None
                     match = max(ranked, key=lambda x: x[1:3])
-                _, _, _, qid, raw_t, row = match
-                text = row[3] or row[4]
-                name = self._extract_player_name_from_ocr(text, dialog_text) if dialog_text else ""
-                formatted = self._format_player_placeholders(text, lang_clean, player_name=name, player_info=player_info)
-                return qid, raw_t, formatted, row[2], row[0]
+                selected = match[3]
+            else:
+                return None, None, None, None, None
+            text = selected.text
+            name = self._extract_player_name_from_ocr(text, dialog_text) if dialog_text else ""
+            formatted = self._format_player_placeholders(text, lang_clean, player_name=name, player_info=player_info)
+            return selected.quest_id, selected.title, formatted, selected.npc_id, selected.text_id
         except Exception as e:
             print(f"[LotroScreenReader] DB lookup error: {e}", file=sys.stderr)
 
@@ -2085,7 +2173,7 @@ class LotroScreenReader:
             if target_npc:
                 cur.execute(
                     f"""
-                    SELECT qt.{text_col}, qt.text_en
+                    SELECT qt.{text_col}, qt.text_en, qt.text_type
                     FROM Quest_Texts qt
                     JOIN NPCs n ON qt.npc_id = n.id
                     WHERE qt.quest_id = ? AND (
@@ -2094,28 +2182,35 @@ class LotroScreenReader:
                         LOWER(n.name_fr) = LOWER(?) OR
                         LOWER(n.name_es) = LOWER(?)
                     )
-                    LIMIT 1
+                    ORDER BY CASE WHEN qt.text_type = 'bestower' THEN 0 ELSE 1 END, qt.order_index
+                    LIMIT 2
                     """,
                     (quest_id, target_npc, target_npc, target_npc, target_npc),
                 )
                 row = cur.fetchone()
+                other = cur.fetchone()
+                if other and row[2] == other[2] == "bestower":
+                    return None
                 if row and (row[0] or row[1]):
                     return self._format_player_placeholders(row[0] or row[1], lang_clean, player_info=player_info)
 
-            # 3. Fallback priority by text_type
+            # 3. Never translate a title-only match into an arbitrary giver's dialogue.
             cur.execute(
                 f"""
-                SELECT {text_col}, text_en FROM Quest_Texts
+                SELECT {text_col}, text_en, text_type FROM Quest_Texts
                 WHERE quest_id = ? AND text_type IN ('bestower', 'dialog', 'description')
                 ORDER BY CASE text_type
                     WHEN 'bestower' THEN 1
                     WHEN 'dialog' THEN 2
                     ELSE 3 END
-                LIMIT 1
+                LIMIT 2
                 """,
                 (quest_id,),
             )
             row = cur.fetchone()
+            other = cur.fetchone()
+            if other and row[2] == other[2] == "bestower":
+                return None
             if row and (row[0] or row[1]):
                 return self._format_player_placeholders(row[0] or row[1], lang_clean, player_info=player_info)
         except Exception as e:

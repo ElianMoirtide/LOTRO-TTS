@@ -467,20 +467,17 @@ class LotroPipelineService:
         use_gpu_ocr = (device == "cuda") and (not low_vram)
 
         logger.info(f"Compute Profile: {profile_desc}")
-        try:
-            from generate_db import check_database_status
-            db_status = check_database_status(self.db_path, base_dir=base_dir)
-            db_ver_label = db_status.get("built_app_version") or "unknown"
-            if db_status.get("status") == "ready":
-                logger.info(
-                    f"Quest DB verified: {db_ver_label} (Schema v{db_status.get('schema_version')}, {db_status.get('size_mb')} MB)"
-                )
-            elif db_status.get("exists"):
-                logger.warning(
-                    f"Quest DB notice: {db_status.get('reason')} (Built: {db_ver_label}) -> Rebuild via 'Build Quest DB' / generate_db.py."
-                )
-        except Exception as e:
-            logger.debug(f"Database metadata check skipped: {e}")
+        from generate_db import upgrade_quest_database
+        db_status = upgrade_quest_database(self.db_path, base_dir)
+        db_ver_label = db_status.get("built_app_version") or "unknown"
+        if db_status.get("status") == "ready":
+            logger.info(
+                f"Quest DB verified: {db_ver_label} (Schema v{db_status.get('schema_version')}, {db_status.get('size_mb')} MB)"
+            )
+        elif db_status.get("exists"):
+            logger.warning(
+                f"Quest DB notice: {db_status.get('reason')} (Built: {db_ver_label}) -> Rebuild via 'Build Quest DB' / generate_db.py."
+            )
 
         logger.info(f"Connecting to Database & Pre-warming OCR ({'CUDA' if use_gpu_ocr else 'CPU'}): {self.db_path}")
         self.screen_reader = LotroScreenReader(str(self.db_path), eager_init=True, use_gpu_ocr=use_gpu_ocr)
@@ -2782,7 +2779,7 @@ def load_or_prompt_config(base_dir: Path, force_prompt: bool = False) -> tuple[s
 
     # Save atomically to config.json so an empty 0 KB file can never be left behind
     try:
-        cfg.update({"version": "v2.0-rc13", "game_lang": game_lang, "tts_lang": tts_lang})
+        cfg.update({"version": "v2.0-rc14", "game_lang": game_lang, "tts_lang": tts_lang})
         payload = json.dumps(cfg, indent=2) + "\n"
         tmp_file = config_file.with_suffix(".json.tmp")
         tmp_file.write_text(payload, encoding="utf-8")

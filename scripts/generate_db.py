@@ -23,8 +23,9 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 # Bump whenever database schema or voice assignment semantics break compatibility with older DB builds
-DB_SCHEMA_VERSION = 3
-DEFAULT_APP_VERSION = "v2.0-rc13"
+# v4 stores every quest giver's dialogue and indexes their localized openings.
+DB_SCHEMA_VERSION = 4
+DEFAULT_APP_VERSION = "v2.0-rc14"
 
 # Add scripts directory to sys.path for embedded Python
 scripts_dir = Path(__file__).resolve().parent
@@ -419,7 +420,7 @@ def check_database_status(
 
     if not has_meta_table or user_version == 0:
         result["status"] = "legacy"
-        result["needs_rebuild"] = False
+        result["needs_rebuild"] = True
         result["update_recommended"] = True
         result["schema_version"] = user_version
         result["built_app_version"] = "Pre-v2.0-rc5"
@@ -463,6 +464,21 @@ def check_database_status(
     result["update_recommended"] = False
     result["reason"] = f"Up to date (built with {built_app}, schema v{db_schema})."
     return result
+
+
+def upgrade_quest_database(db_path: Path, base_dir: Path) -> dict:
+    """Upgrade an existing application database before opening long-lived readers."""
+    status = check_database_status(db_path, base_dir=base_dir)
+    if status["status"] == "legacy" or (
+        status["status"] == "schema_outdated" and status["schema_version"] is not None
+        and status["schema_version"] < DB_SCHEMA_VERSION
+    ):
+        logger.info("Upgrading quest database to schema v%d for multi-NPC quests...", DB_SCHEMA_VERSION)
+        generate_database(base_dir / "src", db_path, app_version=status["current_app_version"])
+        status = check_database_status(db_path, base_dir=base_dir)
+        if status["needs_rebuild"]:
+            raise RuntimeError(status["reason"])
+    return status
 
 
 def generate_database(src_dir: Path, output_db: Path, app_version: str | None = None):
@@ -842,9 +858,8 @@ def _build_database(conn, src_dir, output_db, app_version):
                 )
                 order_idx += 1
 
-            # 4b. Bestower
-            bestower = quest_elem.find("bestower")
-            if bestower is not None:
+            # 4b. Each quest giver can have a different localized introduction.
+            for bestower in quest_elem.findall("bestower"):
                 b_text = bestower.attrib.get("text")
                 b_npc_str = bestower.attrib.get("npcId")
                 b_npc_id = int(b_npc_str) if b_npc_str and b_npc_str.isdigit() else None
@@ -852,8 +867,11 @@ def _build_database(conn, src_dir, output_db, app_version):
                     extra_referenced_npcs[b_npc_id] = clean_text(bestower.attrib.get("npcName"))
                 if b_text:
                     tid = strip_key_prefix(b_text)
-                    quest_texts_dict[tid] = (
-                        tid,
+                    # Two quests can share a localization key (Practice Makes Perfect).
+                    # Keep separate dialogue IDs while reading the same translated label.
+                    row_id = tid if tid not in quest_texts_dict else f"{tid}@{qid}:{order_idx}"
+                    quest_texts_dict[row_id] = (
+                        row_id,
                         qid,
                         "bestower",
                         b_npc_id,

@@ -25,7 +25,7 @@ WIP:
 
 - **Local playback**: No cloud subscription is required. All speech synthesis runs locally on your hardware.
 - **Windows and Linux.** The desktop app sets up speech and screen reading, installs the in-game plugin and builds the quest database. It checks for updates on startup, keeps rollback backups and lets you opt into pre-releases.
-- **Full quest text.** The app reads the entire quest dialogue, including text you'd normally have to scroll to see. For instances and other dialogues without a database match, it reads the visible text.
+- **Full quest text.** The app reads the entire quest dialogue, including text you'd normally have to scroll to see. If several NPCs offer the same quest, it checks the visible dialogue and your selected NPC. If the match is ambiguous, it reads only the visible text. Select the quest giver and try again if the dialogue is cut off.
 - **NPC voices.** Voice cloning uses 190 verified voice profiles in each of German, English and French. Over 2,000 named NPCs have a matching in-game voice. Other NPCs get a consistent voice based on race and gender. You can [customize individual NPCs](#custom-npc-overrides) or choose a single voice in **Narrator Mode**.
 - **Language options.** Read quests from the English, German, French or community-translated Spanish client. Choose the spoken language separately. Italian and Dutch use local translation where supported.
 - **Playback controls.** Adjust volume, reading speed and paragraph pauses. Queue dialogues, replay the last one or lower the game volume while someone is speaking.
@@ -114,7 +114,7 @@ You can also use **Replay Last** and **Skip / Next** in the app. Change the shor
 
 **Timing.** The console lists screen text recognition (OCR), quest lookup, other scan work and total scan time, including retries. The total excludes screen capture, queue time, translation and speech. A lookup for another language is logged separately. The time from trigger to first audio block includes queue time and excludes audio device latency.
 
-**Database updates.** When the quest database needs an upgrade, the app builds and checks a new copy before replacing the old one. Allow enough disk space for both copies during the rebuild.
+**Database updates.** On the first start after upgrading to RC14, LOTRO-TTS rebuilds older quest databases to include all quest givers. If the setup window opens, choose **Setup / Fix & Start**. The app builds and checks a new copy before replacing the old one. Allow enough disk space for both copies during the rebuild.
 
 ## 🗣️ Pronunciation Dictionary
 

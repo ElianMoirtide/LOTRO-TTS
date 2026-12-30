@@ -501,6 +501,11 @@ def main():
             print(f"[ERROR] {msg}")
         sys.exit(1)
 
+    # Keep previews and explicitly supplied databases read-only.
+    if not args.db and not args.list_zones and not args.dry_run:
+        from generate_db import upgrade_quest_database
+        upgrade_quest_database(db_path, BASE_DIR)
+
     text_types = [t.strip() for t in args.text_types.split(",") if t.strip()]
     cat_set = None
     if args.category:
