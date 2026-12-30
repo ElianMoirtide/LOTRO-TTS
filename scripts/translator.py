@@ -150,7 +150,7 @@ class LotroTranslator:
         if not model_id:
             raise ValueError(f"No translation model configured for '{lookup_key}'.")
 
-        logger.info(f"Loading translation model '{model_id}' on device [{self.device.upper()}]...")
+        logger.info(f"Loading translation model '{model_id}' on device [{self.device.upper()}]")
         import warnings
         from transformers import MarianMTModel, MarianTokenizer
         import torch
@@ -177,7 +177,7 @@ class LotroTranslator:
                 tokenizer = MarianTokenizer.from_pretrained(model_id, local_files_only=True)
                 model = MarianMTModel.from_pretrained(model_id, local_files_only=True, use_safetensors=False)
             except Exception:
-                logger.info(f"Downloading translation model '{model_id}' (one-time download)...")
+                logger.info(f"Downloading translation model '{model_id}' (one-time download)")
                 tokenizer = MarianTokenizer.from_pretrained(model_id)
                 model = MarianMTModel.from_pretrained(model_id, use_safetensors=False)
 
@@ -261,9 +261,9 @@ class LotroTranslator:
             current_text = text
             for idx, pair_key in enumerate(chain):
                 if len(chain) == 1:
-                    logger.info(f"Translating text ({len(current_text)} chars) from '{src_lang}' to '{target_lang}' via MarianMT...")
+                    logger.info(f"Translating text ({len(current_text)} chars) from '{src_lang}' to '{target_lang}' via MarianMT")
                 else:
-                    logger.info(f"Translating text step {idx + 1}/{len(chain)} ({pair_key}) via MarianMT...")
+                    logger.info(f"Translating text step {idx + 1}/{len(chain)} ({pair_key}) via MarianMT")
 
                 model, tokenizer = self._get_model_and_tokenizer(pair_key)
                 current_text = self._translate_pass(current_text, model, tokenizer, device)
@@ -282,6 +282,6 @@ class LotroTranslator:
         finally:
             conn.close()
 
-        logger.info(f"Translation complete: '{translated_text[:60]}...'")
+        logger.info(f"Translation preview: '{translated_text[:60]}'")
         return translated_text
 

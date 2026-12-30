@@ -72,7 +72,7 @@ internal static class WindowsUpdate
         echo Updating LOTRO-TTS. See update.log for details.
         call :install >>"update.log" 2>&1
         if errorlevel 1 goto failed
-        echo Restarting LOTRO-TTS...
+        echo Restarting LOTRO-TTS
         start "" ".\LOTRO-TTS.exe"
         if errorlevel 1 goto failed
         rd /s /q "_update_temp" >>"update.log" 2>&1
@@ -96,20 +96,20 @@ internal static class WindowsUpdate
         if errorlevel 1 exit /b 1
 
         if not exist "%LOTRO_PAYLOAD%\python\win64\" goto app
-        echo Updating Python and preserving installed packages...
+        echo Updating Python and preserving installed packages
         "%COPYTOOL%" "%LOTRO_PAYLOAD%\python\win64" "python\win64" /E /IS /IT /XD site-packages Scripts share /R:5 /W:1 /NP /NFL /NDL
         if errorlevel 8 goto copyFailed
         "%PS%" -NoProfile -NonInteractive -Command "$ErrorActionPreference='Stop'; Get-ChildItem -LiteralPath 'python\win64' -Filter '*._pth' | ForEach-Object { $file=$_.FullName; [IO.File]::WriteAllText($file,[IO.File]::ReadAllText($file).Replace('#import site','import site')) }"
         if errorlevel 1 exit /b 1
 
         :app
-        echo Updating application files...
+        echo Updating application files
         "%COPYTOOL%" "%LOTRO_PAYLOAD%" "." /E /IS /IT /XD python engine models cache logs .git scratch _update_temp /XF LOTRO-TTS.exe apply_update.cmd config.json lotro.db translation_cache.db *.db-wal *.db-shm *.db-journal npc_races_custom.json pronunciation_custom.json *.log /R:5 /W:1 /NP /NFL /NDL
         if errorlevel 8 goto copyFailed
         if not exist "config.json" if exist "%LOTRO_PAYLOAD%\config.json" copy /y "%LOTRO_PAYLOAD%\config.json" "config.json" || exit /b 1
         if not exist "data\pronunciation_custom.json" if exist "%LOTRO_PAYLOAD%\data\pronunciation_custom.json" copy /y "%LOTRO_PAYLOAD%\data\pronunciation_custom.json" "data\pronunciation_custom.json" || exit /b 1
 
-        echo Updating executable...
+        echo Updating executable
         "%COPYTOOL%" "%LOTRO_PAYLOAD%" "." LOTRO-TTS.exe /IS /IT /R:5 /W:1 /NP
         if errorlevel 8 goto copyFailed
         set "CHECK_EXE=.\LOTRO-TTS.exe"

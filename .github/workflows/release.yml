@@ -42,7 +42,7 @@ jobs:
           fi
 
           echo "TAG=${TAG}" >> $GITHUB_ENV
-          echo "Selected package tag: ${TAG}"
+          echo "Selected package tag ${TAG}"
 
       - name: Setup .NET 10
         uses: actions/setup-dotnet@v4
@@ -71,62 +71,49 @@ jobs:
             -p:EnableCompressionInSingleFile=true \
             -o pub_linux
 
-      - name: Package Windows Zip (x64)
+      - name: Package Windows and Linux ZIPs (x64)
+        shell: bash
         run: |
-          mkdir -p dist/win_staging
-          rsync -av --exclude='.git' \
-                    --exclude='.github' \
-                    --exclude='.vscode' \
-                    --exclude='*.pyc' \
-                    --exclude='__pycache__' \
-                    --exclude='LOTRO-TTS' \
-                    --exclude='LOTRO-TTS.exe' \
-                    --exclude='src/quests' \
-                    --exclude='src/LotroTtsGui/bin' \
-                    --exclude='src/LotroTtsGui/obj' \
-                    --exclude='pub_win' \
-                    --exclude='pub_linux' \
-                    --exclude='dist' \
-                    --exclude='_update_temp' \
-                    ./ dist/win_staging/
+          set -euo pipefail
+          mkdir -p dist
 
-          # Copy freshly compiled self-contained Windows executable into package root
-          cp pub_win/LOTRO-TTS.exe dist/win_staging/LOTRO-TTS.exe
+          # Only ship tracked runtime files and the freshly published launchers.
+          common=(
+            README.md
+            data/piper_voices.json data/pronunciation.json data/pronunciation_custom.json
+            ':(glob)data/voices/*/voice_index.json' ':(glob)data/voices/*/*/*.ogg'
+            src/.etags.json ':(glob)src/meta/*.xml'
+            ':(glob)src/npc/*.xml' src/npc/npc_races.json src/npc/npc_races_custom.json
+            src/plugins/TTS/Main.lua src/plugins/TTS/TTS.plugin
+            scripts/{assign_voices,generate_db,lotro_service,pack_catalog,pregenerate_zone}.py
+            scripts/{omnivoice_audiocpp,piper_backend,qwen3_backend}.py
+            scripts/{scrape_npc_races,screen_reader,setup_tts,speech_levels}.py
+            scripts/{translator,tts_speaker,update_sources}.py
+          )
+          commands=(run_generate_db run_scrape_races run_update_sources setup_tts start_lotro_tts test_speech)
+          windows=(python/win64/ scripts/bat/run_pregenerate_zone.bat)
+          linux=()
+          for command in "${commands[@]}"; do
+            windows+=("scripts/bat/$command.bat")
+            linux+=("scripts/sh/$command.sh")
+          done
 
-          cd dist/win_staging
-          7z a -tzip -mx=9 -mfb=258 -mpass=15 "../../dist/LOTRO-TTS-${TAG}-Windows-x64.zip" .
-          cd ../..
+          package() {
+            local platform="$1" launcher="$2" stage
+            shift 2
+            stage=$(mktemp -d)
+            git ls-files -z --error-unmatch -- "${common[@]}" "$@" |
+              rsync -a --from0 --files-from=- ./ "$stage/"
+            install -m 755 "$launcher" "$stage/"
+            if [ "$platform" = Linux ]; then
+              chmod +x "$stage"/scripts/sh/*.sh
+            fi
+            local archive="$PWD/dist/LOTRO-TTS-${TAG}-${platform}-x64.zip"
+            (cd "$stage" && 7z a -tzip -mx=9 -mfb=258 -mpass=15 "$archive" .)
+          }
 
-      - name: Package Linux Zip (x64)
-        run: |
-          mkdir -p dist/linux_staging
-          rsync -av --exclude='.git' \
-                    --exclude='.github' \
-                    --exclude='.vscode' \
-                    --exclude='*.pyc' \
-                    --exclude='__pycache__' \
-                    --exclude='LOTRO-TTS' \
-                    --exclude='LOTRO-TTS.exe' \
-                    --exclude='python/win64' \
-                    --exclude='src/quests' \
-                    --exclude='src/LotroTtsGui/bin' \
-                    --exclude='src/LotroTtsGui/obj' \
-                    --exclude='pub_win' \
-                    --exclude='pub_linux' \
-                    --exclude='dist' \
-                    --exclude='_update_temp' \
-                    ./ dist/linux_staging/
-
-          # Copy freshly compiled self-contained Linux executable into package root
-          cp pub_linux/LOTRO-TTS dist/linux_staging/LOTRO-TTS
-
-          # Ensure execution permissions for Linux executable and scripts
-          chmod +x dist/linux_staging/LOTRO-TTS
-          find dist/linux_staging -name "*.sh" -exec chmod +x {} + 2>/dev/null || true
-
-          cd dist/linux_staging
-          7z a -tzip -mx=9 -mfb=258 -mpass=15 "../../dist/LOTRO-TTS-${TAG}-Linux-x64.zip" .
-          cd ../..
+          package Windows pub_win/LOTRO-TTS.exe "${windows[@]}"
+          package Linux pub_linux/LOTRO-TTS "${linux[@]}"
 
       - name: Upload Workflow Artifacts (Action Summary)
         uses: actions/upload-artifact@v4
@@ -139,28 +126,33 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          # Older clients display this text before offering their broken updater.
-          notice="A one-time clean install is required for v2.0. Skip 'Download & Install Update' and choose 'Open in Browser'. Download the Windows or Linux ZIP from Assets, extract it into a new, empty folder and run setup again. Keep your old folder until v2.0 works. Future updates can use the built-in updater."
-          notes="Automated release packages for ${TAG}."
-          echo "Checking release for tag: ${TAG}..."
-          if gh release view "${TAG}" --json body --jq '.body // ""' > "$RUNNER_TEMP/release-body.md"; then
-            if [ "$TAG" = "v2.0" ] && ! grep -Fq 'A one-time clean install is required for v2.0.' "$RUNNER_TEMP/release-body.md"; then
-              { printf '%s\n\n' "$notice"; cat "$RUNNER_TEMP/release-body.md"; } > "$RUNNER_TEMP/v2-notes.md"
-              gh release edit "$TAG" --notes-file "$RUNNER_TEMP/v2-notes.md"
+          notes=".github/release-notes/v2.0.md"
+          body="$RUNNER_TEMP/release-body.md"
+          echo "Checking release for ${TAG}"
+          if gh release view "${TAG}" --json body --jq '.body // ""' > "$body"; then
+            if [ "$TAG" = "v2.0" ]; then
+              if ! grep -q '[^[:space:]]' "$body"; then
+                gh release edit "$TAG" --notes-file "$notes"
+              elif ! grep -Fq 'A one-time clean install is required for v2.0.' "$body"; then
+                # Keep custom release notes and prepend only the installation instructions.
+                { awk '/^## / {exit} {print}' "$notes"; cat "$body"; } > "$RUNNER_TEMP/v2-notes.md"
+                gh release edit "$TAG" --notes-file "$RUNNER_TEMP/v2-notes.md"
+              fi
             fi
-            echo "Release '${TAG}' found. Uploading release assets..."
+            echo "Uploading assets for ${TAG}"
             gh release upload "${TAG}" \
               dist/LOTRO-TTS-${TAG}-Windows-x64.zip \
               dist/LOTRO-TTS-${TAG}-Linux-x64.zip \
               --clobber
           else
-            echo "Release '${TAG}' does not exist on GitHub yet. Creating release '${TAG}'..."
-            if [ "$TAG" = "v2.0" ]; then
-              notes="$notice"
+            echo "Creating release ${TAG}"
+            if [ "$TAG" != "v2.0" ]; then
+              notes="$RUNNER_TEMP/default-notes.md"
+              echo "Automated release packages for ${TAG}." > "$notes"
             fi
             gh release create "${TAG}" \
               dist/LOTRO-TTS-${TAG}-Windows-x64.zip \
               dist/LOTRO-TTS-${TAG}-Linux-x64.zip \
               --title "LOTRO-TTS ${TAG}" \
-              --notes "$notes"
+              --notes-file "$notes"
           fi

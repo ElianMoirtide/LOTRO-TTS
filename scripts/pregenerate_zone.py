@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-LOTRO-TTS Offline Zone & Quest Pack Pre-Generator (rc11 — OmniVoice + Qwen3-TTS)
+LOTRO-TTS offline audio generation for zones and quest packs
 ================================================================================
 Pre-synthesizes quest dialogues directly from `data/lotro.db` (no quests.xml or
 GitHub downloads required) into LOTRO-TTS's native `cache/audio/<md5>.ogg` (Opus,
@@ -526,14 +526,14 @@ def main():
         if listing["packs"]:
             print("\nQuest Packs:")
             for p in listing["packs"]:
-                print(f"  {p['pack_id']:<28}  [{p['level_range']:<8}]  {p['quests']:>4} quests / {p['lines']:>5} lines  —  {p['name']}")
+                print(f"  {p['pack_id']:<28}  [{p['level_range']:<8}]  {p['quests']:>4} quests / {p['lines']:>5} lines  {p['name']}")
         return
 
     if args.tts_engine == "piper" and lang not in ("de", "en", "fr", "es"):
         parser.error("Piper supports DE, EN, FR and ES. Choose a matching --lang.")
 
     if not args.zone and not cat_set and not args.pack:
-        print("[ERROR] Specify --zone <name>, --category <id...>, or --pack <pack_id> (or --list-zones to browse).")
+        print("[ERROR] Use --zone with a name, --category with one or more IDs, or --pack with a pack ID. Use --list-zones to browse.")
         sys.exit(1)
 
     profiles = load_characters(args, BASE_DIR, cfg=cfg)
@@ -739,7 +739,7 @@ def main():
 
         print(
             f"Pre-generating {len(pending)} dialogues ({already_cached} already cached) "
-            f"[Engine={speaker.tts_engine}, Format={summary['format']}, Lang={lang.upper()}]..."
+            f"[Engine={speaker.tts_engine}, Format={summary['format']}, Lang={lang.upper()}]"
         )
         t_start = time.time()
         synthesized_sentences = 0

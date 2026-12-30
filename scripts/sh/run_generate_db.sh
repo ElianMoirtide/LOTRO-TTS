@@ -4,9 +4,7 @@ set -e
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR/../.."
 
-echo "========================================================"
 echo "LOTRO-TTS SQLite Database Generator"
-echo "========================================================"
 echo ""
 
 PYTHON_EXE=""
@@ -25,7 +23,7 @@ fi
 
 echo "Python: $PYTHON_EXE"
 echo ""
-echo "Starting generate_db.py..."
+echo "Starting generate_db.py"
 echo ""
 
 "$PYTHON_EXE" scripts/generate_db.py "$@"

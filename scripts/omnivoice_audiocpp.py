@@ -81,7 +81,7 @@ def find_omnivoice_model_source(base_dir: Path) -> Optional[Path]:
 def can_use_omnivoice_audiocpp(base_dir: Path, device: str) -> bool:
     """
     Returns True if audio.cpp OmniVoice acceleration is available and beneficial for `device`.
-    Only enabled on GPU backends ('cuda' / 'vulkan') — on CPU, PyTorch BF16 Packed-CFG is ~2x faster.
+    Enabled only on CUDA and Vulkan. PyTorch BF16 Packed-CFG is about twice as fast on CPU.
     """
     override = (os.environ.get("LOTRO_OMNIVOICE_BACKEND") or "auto").strip().lower()
     if override in ("pytorch", "torch", "python"):
@@ -205,7 +205,7 @@ class OmniVoiceAudioCppBackend:
             existing_ld = env.get("LD_LIBRARY_PATH", "")
             env["LD_LIBRARY_PATH"] = os.pathsep.join(lib_dirs + ([existing_ld] if existing_ld else []))
 
-        print(f"[OmniVoice] Starting audio.cpp GPU accelerator ({self.device_label}) on 127.0.0.1:{self.port}...")
+        print(f"[OmniVoice] Starting audio.cpp GPU accelerator ({self.device_label}) on 127.0.0.1:{self.port}")
         self._proc = subprocess.Popen(
             cmd,
             cwd=server_dir,
@@ -306,7 +306,7 @@ class OmniVoiceAudioCppBackend:
         seed: Optional[int] = None,
     ) -> np.ndarray:
         if self._proc is None or self._proc.poll() is not None:
-            print("[OmniVoice] audio.cpp server is not running; restarting automatically...", flush=True)
+            print("[OmniVoice] audio.cpp server is not running; restarting automatically", flush=True)
             self._reset_http_conn()
             self._start_server()
 

@@ -63,10 +63,8 @@ def ensure_linux_python():
     if linux_py.exists():
         return
 
-    print("========================================================")
     print("Standalone Python for Linux not found.")
-    print("Downloading portable Python 3.13 from python-build-standalone...")
-    print("========================================================")
+    print("Downloading portable Python 3.13 from python-build-standalone")
 
     LINUX64_DIR.mkdir(parents=True, exist_ok=True)
     temp_tar = BASE_DIR / "python" / "linux64_python.tar.gz"
@@ -74,7 +72,7 @@ def ensure_linux_python():
     import tarfile
     urllib.request.urlretrieve(STANDALONE_PYTHON_LINUX_URL, str(temp_tar))
 
-    print("Extracting portable Python to python/linux64...")
+    print("Extracting portable Python to python/linux64")
     with tarfile.open(temp_tar, "r:gz") as tar:
         for member in tar.getmembers():
             parts = Path(member.name).parts
@@ -182,7 +180,7 @@ def detect_nvidia_gpu() -> dict:
 
     if is_blackwell:
         cuda_tag = "cu130"
-        cuda_label = "CUDA 13.0 (cu130 - Blackwell sm_120)"
+        cuda_label = "CUDA 13.0 (cu130 for Blackwell sm_120)"
         index_url = PYTORCH_CUDA13_INDEX
     else:
         cuda_tag = "cu126"
@@ -278,13 +276,13 @@ def install_pip():
         print("Pip is already installed.")
         return
 
-    print("Downloading get-pip.py...")
+    print("Downloading get-pip.py")
     get_pip_url = "https://bootstrap.pypa.io/get-pip.py"
     get_pip_dir = WIN64_DIR if sys.platform.startswith("win") else LINUX64_DIR
     get_pip_path = get_pip_dir / "get-pip.py"
     download_file(get_pip_url, get_pip_path)
 
-    print("Installing pip into embedded Python...")
+    print("Installing pip into embedded Python")
     subprocess.run([str(PYTHON_EXE), str(get_pip_path), "--no-warn-script-location"], check=True)
     if get_pip_path.exists():
         get_pip_path.unlink()
@@ -314,9 +312,9 @@ def linux_pip_build_env():
                 "\n[WARNING] No C compiler found (clang, cc or gcc)!\n"
                 "  'evdev' (needed by pynput for hotkeys and the mouse trigger) is built from source on Linux.\n"
                 "  Recommended install:\n"
-                "    - Ubuntu/Debian/Mint: sudo apt install build-essential\n"
-                "    - Arch/SteamOS:       sudo pacman -S base-devel\n"
-                "    - Fedora:             sudo dnf install gcc",
+                "    Ubuntu/Debian/Mint: sudo apt install build-essential\n"
+                "    Arch/SteamOS:       sudo pacman -S base-devel\n"
+                "    Fedora:             sudo dnf install gcc",
                 flush=True,
             )
     if not Path("/usr/include/linux/input.h").exists():
@@ -324,9 +322,9 @@ def linux_pip_build_env():
             "\n[WARNING] Kernel headers not found (/usr/include/linux/input.h)!\n"
             "  'evdev' (needed by pynput for hotkeys and the mouse trigger) needs them to build.\n"
             "  Recommended install:\n"
-            "    - Ubuntu/Debian/Mint: sudo apt install linux-libc-dev\n"
-            "    - Arch/SteamOS:       sudo pacman -S linux-api-headers\n"
-            "    - Fedora:             sudo dnf install kernel-headers",
+            "    Ubuntu/Debian/Mint: sudo apt install linux-libc-dev\n"
+            "    Arch/SteamOS:       sudo pacman -S linux-api-headers\n"
+            "    Fedora:             sudo dnf install kernel-headers",
             flush=True,
         )
     return env
@@ -345,15 +343,15 @@ def install_packages(mode: str):
     if mode in ["nvidia", "cuda", "gpu", "cu126", "cu128", "cu130"]:
         if mode == "cu130":
             cuda_tag = "cu130"
-            mode_label = "NVIDIA GPU (CUDA 13.0 - Manual Override)"
+            mode_label = "NVIDIA GPU (CUDA 13.0, manual override)"
             torch_index = PYTORCH_CUDA13_INDEX
         elif mode == "cu128":
             cuda_tag = "cu128"
-            mode_label = "NVIDIA GPU (CUDA 12.8 - Manual Override)"
+            mode_label = "NVIDIA GPU (CUDA 12.8, manual override)"
             torch_index = "https://download.pytorch.org/whl/cu128"
         elif mode == "cu126":
             cuda_tag = "cu126"
-            mode_label = "NVIDIA GPU (CUDA 12.6 - Manual Override)"
+            mode_label = "NVIDIA GPU (CUDA 12.6, manual override)"
             torch_index = PYTORCH_CUDA12_INDEX
         else:
             gpu_info = detect_nvidia_gpu()
@@ -372,17 +370,15 @@ def install_packages(mode: str):
                 print(f"  -> Automatically selected PyTorch CUDA 12.6 ({cuda_tag}) build.")
     elif mode in ["amd", "rocm"]:
         if sys.platform.startswith("linux"):
-            mode_label = "AMD GPU (ROCm 7.2 - RDNA 3/4)"
+            mode_label = "AMD GPU (ROCm 7.2 for RDNA 3 and 4)"
         else:
-            mode_label = "AMD GPU (ROCm 6.x / 10.x - RDNA 3/4)"
+            mode_label = "AMD GPU (ROCm 6.x / 10.x for RDNA 3 and 4)"
         torch_index = PYTORCH_ROCM_INDEX
     else:
         mode_label = "CPU ONLY"
         torch_index = "https://download.pytorch.org/whl/cpu"
 
-    print(f"\n========================================================")
-    print(f"Installing PyTorch & TorchAudio in mode: {mode_label}...")
-    print(f"========================================================")
+    print(f"Installing PyTorch and TorchAudio in mode {mode_label}")
     print(f"Using PyTorch wheel index: {torch_index}", flush=True)
 
     # Build environment for pip (Linux: compiler fallback + header checks; None elsewhere)
@@ -417,10 +413,8 @@ def install_packages(mode: str):
     if sys.platform.startswith("linux"):
         # Pure-Python D-Bus client for the xdg-desktop-portal screen capture backend (Wayland)
         extra_packages.append("jeepney")
-    print(f"\n========================================================", flush=True)
-    print(f"Installing Voice Cloning, Screenreader & Dependencies:", flush=True)
+    print(f"Installing voice cloning and screen reader dependencies", flush=True)
     print(f"  {', '.join(extra_packages)}", flush=True)
-    print(f"========================================================", flush=True)
     cmd_extra = [
         str(PYTHON_EXE), "-m", "pip", "install",
         "--upgrade", "--no-input", "--disable-pip-version-check", "--no-warn-script-location"
@@ -430,7 +424,7 @@ def install_packages(mode: str):
     if cuda_tag:
         # Install onnxruntime-gpu matching the CUDA generation after rapidocr
         # so CPU onnxruntime does not shadow CUDAExecutionProvider
-        print(f"\nConfiguring ONNX Runtime GPU for {cuda_tag.upper()}...", flush=True)
+        print(f"\nConfiguring ONNX Runtime GPU for {cuda_tag.upper()}", flush=True)
         if cuda_tag == "cu130":
             # CUDA 13.0 / Blackwell uses modern onnxruntime-gpu
             cmd_ort_gpu = [
@@ -477,9 +471,9 @@ def install_packages(mode: str):
                 "\n[WARNING] System library 'libportaudio.so.2' (PortAudio) was not found!\n"
                 "  'sounddevice' real-time streaming needs PortAudio on Linux (fallback CLI players will be used otherwise).\n"
                 "  Recommended install:\n"
-                "    - Ubuntu/Debian/Mint: sudo apt install libportaudio2\n"
-                "    - Arch/SteamOS:       sudo pacman -S portaudio\n"
-                "    - Fedora:             sudo dnf install portaudio",
+                "    Ubuntu/Debian/Mint: sudo apt install libportaudio2\n"
+                "    Arch/SteamOS:       sudo pacman -S portaudio\n"
+                "    Fedora:             sudo dnf install portaudio",
                 flush=True,
             )
         if not shutil.which("wmctrl") and not shutil.which("xdotool"):
@@ -521,9 +515,7 @@ def install_packages(mode: str):
         "print('OmniVoice & Whisper: Successfully loaded!')\n"
     )
     verify_cmd = [str(PYTHON_EXE), "-c", verify_code]
-    print("\n========================================================", flush=True)
     print("Verifying Installation:", flush=True)
-    print("========================================================", flush=True)
     subprocess.run(verify_cmd, check=True, env=verify_env)
 
 
@@ -541,9 +533,9 @@ def download_file(url: str, dest: Path, label: str = "", max_retries: int = 5):
                 headers["Range"] = f"bytes={existing}-"
 
             if attempt == 1:
-                print(f"Downloading {tag}...", flush=True)
+                print(f"Downloading {tag}", flush=True)
             else:
-                print(f"Retrying {tag} (attempt {attempt}/{max_retries}, resuming at {existing // 1048576} MB)...", flush=True)
+                print(f"Retrying {tag} (attempt {attempt}/{max_retries}, resuming at {existing // 1048576} MB)", flush=True)
 
             req = urllib.request.Request(url, headers=headers)
             with urllib.request.urlopen(req, timeout=60) as resp:
@@ -582,7 +574,7 @@ def download_file(url: str, dest: Path, label: str = "", max_retries: int = 5):
             if attempt >= max_retries:
                 raise
             wait_s = min(15, 2 * attempt)
-            print(f"  [WARN] Network error on {tag}: {e} — retrying in {wait_s}s...", flush=True)
+            print(f"  [WARN] Network error on {tag}: {e}. Retrying in {wait_s}s", flush=True)
             time.sleep(wait_s)
 
 
@@ -679,9 +671,7 @@ def install_qwen3_audiocpp(mode: str, model_size: str):
             else f"audio-{AUDIOCPP_VERSION}-bin-ubuntu-x64-cpu-portable.tar.gz"
         ]
 
-    print("\n========================================================", flush=True)
-    print(f"Installing audio.cpp {AUDIOCPP_VERSION} ({hw.upper()}) into {AUDIOCPP_DIR}...", flush=True)
-    print("========================================================", flush=True)
+    print(f"Installing audio.cpp {AUDIOCPP_VERSION} ({hw.upper()}) into {AUDIOCPP_DIR}", flush=True)
 
     AUDIOCPP_DIR.mkdir(parents=True, exist_ok=True)
     marker_file = AUDIOCPP_DIR / ".installed_archives"
@@ -707,7 +697,7 @@ def install_qwen3_audiocpp(mode: str, model_size: str):
         url = f"{AUDIOCPP_RELEASE_BASE}/{asset_name}"
         dest = tmp_dir / asset_name
         download_file(url, dest, asset_name)
-        print(f"Extracting {asset_name}...", flush=True)
+        print(f"Extracting {asset_name}", flush=True)
         _extract_archive_flat_into(dest, AUDIOCPP_DIR)
         dest.unlink(missing_ok=True)
         installed_set.add(asset_name)
@@ -718,16 +708,14 @@ def install_qwen3_audiocpp(mode: str, model_size: str):
     if gguf_dest.is_file() and gguf_dest.stat().st_size > 100_000_000:
         print(f"\n[OK] Qwen3-TTS GGUF already present: {gguf_dest} ({gguf_dest.stat().st_size // 1048576} MB)", flush=True)
     else:
-        print("\n========================================================", flush=True)
-        print(f"Downloading Qwen3-TTS {model_size.upper()} Base GGUF model...", flush=True)
-        print("========================================================", flush=True)
+        print(f"Downloading Qwen3-TTS {model_size.upper()} Base GGUF model", flush=True)
         download_file(gguf_url, gguf_dest, gguf_name)
 
     install_audio_dependencies(["imageio-ffmpeg"], upgrade=True)
 
     if cuda_tag:
         pip_env = linux_pip_build_env()
-        print(f"\nConfiguring ONNX Runtime GPU for {cuda_tag.upper()} (no PyTorch required)...", flush=True)
+        print(f"\nConfiguring ONNX Runtime GPU for {cuda_tag.upper()} (no PyTorch required)", flush=True)
         ort_pkg = "onnxruntime-gpu" if cuda_tag == "cu130" else "onnxruntime-gpu==1.20.0"
         subprocess.run(
             [
@@ -771,9 +759,7 @@ def install_qwen3_audiocpp(mode: str, model_size: str):
         "print(f'Qwen3-TTS GGUF  : {gguf}'); "
         "assert srv is not None and gguf is not None, 'audio.cpp binary or GGUF model missing!'"
     )
-    print("\n========================================================", flush=True)
     print("Verifying Qwen3-TTS Installation:", flush=True)
-    print("========================================================", flush=True)
     subprocess.run([str(PYTHON_EXE), "-c", verify_code], cwd=str(BASE_DIR), check=True)
 
 
@@ -795,10 +781,8 @@ def install_audio_dependencies(extra, *, upgrade=False):
         core_packages.append("jeepney")
 
     pip_env = linux_pip_build_env()
-    print("\n========================================================", flush=True)
-    print("Installing Lightweight Python Audio & OCR Dependencies:", flush=True)
+    print("Installing audio and OCR dependencies", flush=True)
     print(f"  {', '.join(core_packages)}", flush=True)
-    print("========================================================", flush=True)
     subprocess.run(
         [
             str(PYTHON_EXE), "-m", "pip", "install",
@@ -872,7 +856,6 @@ def main():
     parser.add_argument("--lang", choices=["de", "en", "fr", "es"], default="de", help="Piper voice language")
     args = parser.parse_args()
 
-    print("=" * 60)
     print("LOTRO-TTS Audio & TTS Environment Setup")
     if args.engine == "piper":
         print(f"Engine: Piper | CPU narrator | {args.lang.upper()}")
@@ -886,7 +869,6 @@ def main():
         print("Estimated download 3-10 GB including first use. Allow 20 GB free.")
     if args.engine != "piper" and args.mode in ("auto", "cpu"):
         print("CPU cloning can take minutes per sentence. For older CPUs try --engine piper --lang de.")
-    print("=" * 60, flush=True)
 
     ensure_linux_python()
     SETUP_MARKER.parent.mkdir(parents=True, exist_ok=True)

@@ -4,7 +4,7 @@ LOTRO-TTS reads quests and instance dialogue aloud in **The Lord of the Rings On
 
 > **Moving from a pre-release to v2.0 requires a one-time clean install.** Close LOTRO-TTS, [download the v2.0 ZIP for your operating system](https://github.com/ElianMoirtide/LOTRO-TTS/releases/tag/v2.0), extract it into a new, empty folder and run [first-time setup](#first-time-setup) again. Skip the in-app updater for this upgrade. Keep your previous folder until the new installation works. You can use the built-in updater again for later versions.
 
-The app supports **English, German and French** game clients. Depending on your setup, you can listen in those languages or in **Spanish, Italian or Dutch**. Setup and initial model downloads require internet access.
+The app supports **English, German and French** game clients, plus **Spanish** through [LOTRO en Español](https://lotroenespanol.com/). Depending on your setup, you can listen in those languages or in **Italian or Dutch**. Setup and initial model downloads require internet access.
 
 [Hardware and download sizes](#hardware-and-download-sizes) · [First-time setup](#first-time-setup) · [In-game controls](#in-game-controls)
 
@@ -29,7 +29,7 @@ WIP:
 - **Windows and Linux.** The desktop app sets up speech and screen reading, installs the in-game plugin and builds the quest database. It checks for updates on startup, keeps rollback backups and lets you opt into pre-releases.
 - **Full quest text.** The app checks the quest title, visible dialogue and selected NPC. If several entries match, it can still read the full text when they all agree. Otherwise it reads only the visible lines. Select the quest giver and try again if the dialogue is cut off.
 - **Speaker selection.** If the speaker is unclear, the app uses an NPC voice only when every matching entry shares that voice. Otherwise the narrator reads the dialogue.
-- **NPC voices.** Voice cloning uses 190 verified voice profiles in each of German, English and French. Over 2,000 named NPCs have a matching in-game voice. Other NPCs get a consistent voice based on race and gender. You can [customize individual NPCs](#custom-npc-overrides) or choose a single voice in **Narrator Mode**.
+- **NPC voices.** Voice cloning uses 569 verified voice profiles across German, English and French. Over 2,000 named NPCs have a matching in-game voice. Other NPCs get a consistent voice based on race and gender. You can [customize individual NPCs](#custom-npc-overrides) or choose a single voice in **Narrator Mode**.
 - **Language options.** Read quests from the English, German, French or community-translated Spanish client. Choose the spoken language separately. Italian and Dutch use local translation where supported.
 - **Playback controls.** Adjust volume, reading speed and paragraph pauses. Queue dialogues, replay the last one or lower the game volume while someone is speaking.
 - **Streaming and replay.** Playback can start while the app generates later sentences. Completed dialogues are saved locally for reuse. You can also generate a zone's dialogue in advance. Replay skips the screen scan and quest lookup.
@@ -168,7 +168,7 @@ Click **Build Quest DB** or run `scripts/generate_db.py` to apply changes. Custo
 
 ## Command-line tools
 
-Run the scripts from the application folder. Windows scripts are in `scripts/bat/` and Linux scripts are in `scripts/sh/`.
+Run the scripts from the application folder. Each release ZIP includes only the scripts for your platform. Look in `scripts/bat/` on Windows or `scripts/sh/` on Linux.
 
 | Task | Windows | Linux |
 | --- | --- | --- |
@@ -178,7 +178,7 @@ Run the scripts from the application folder. Windows scripts are in `scripts/bat
 | Download updated quest data and rebuild the database | `run_update_sources.bat` | `run_update_sources.sh` |
 | Fill in missing NPC details from LOTRO Wiki | `run_scrape_races.bat` | `run_scrape_races.sh` |
 | Generate voice cloning samples in `audio_samples/` | `test_speech.bat` | `test_speech.sh` |
-| Build the desktop app from source | `build_gui.bat` | `build_gui.sh` |
+| Generate speech for a zone in advance | `run_pregenerate_zone.bat` | No shell wrapper |
 
 ### CLI Arguments for `scripts/lotro_service.py`
 
@@ -205,7 +205,9 @@ python\win64\python.exe scripts\lotro_service.py [OPTIONS]
 
 ---
 
-## 📁 Repository Structure
+## 📁 Application folder
+
+The layout below covers both platforms and includes files created during setup. Each ZIP contains one launcher.
 
 ```
 LOTRO-TTS/
@@ -215,10 +217,10 @@ LOTRO-TTS/
 ├── data/
 │   ├── lotro.db              # Generated quest database
 │   ├── pronunciation.json    # Built-in Middle-earth pronunciation rules (+ pronunciation_custom.json)
-│   └── voices/               # 190 Quest-Verified Voice Profiles per language (570 .ogg files)
-│       ├── de/               # German reference audio profiles & voice_index.json
-│       ├── en/               # English reference audio profiles & voice_index.json
-│       └── fr/               # French reference audio profiles & voice_index.json
+│   └── voices/               # 569 reference recordings
+│       ├── de/               # 190 German recordings and voice_index.json
+│       ├── en/               # 189 English recordings and voice_index.json
+│       └── fr/               # 190 French recordings and voice_index.json
 ├── python/
 │   ├── win64/                # Bundled runtime for Windows
 │   └── linux64/              # Runtime downloaded during Linux setup
@@ -232,14 +234,20 @@ LOTRO-TTS/
 │   ├── update_sources.py     # Updater for LotroCompanion NPC/Quest XMLs
 │   ├── scrape_npc_races.py   # Race metadata scraper for lotro-wiki.com
 │   ├── setup_tts.py          # Speech and screen recognition setup
-│   ├── bat/                  # Windows CLI batch scripts (incl. build_gui.bat)
-│   └── sh/                   # Linux CLI shell scripts (incl. build_gui.sh)
+│   ├── bat/                  # Windows command-line tools
+│   └── sh/                   # Linux command-line tools
 └── src/
-    ├── LotroTtsGui/          # Desktop app source code
+    ├── meta/                 # Quest categories, regions and store metadata
     ├── npc/                  # Extracted LOTRO NPC XMLs, cached races & npc_races_custom.json
     ├── quests/               # Extracted LOTRO Quest XMLs (auto-fetched on first run if missing)
     └── plugins/TTS/          # Lua Plugin for the LOTRO client (in-game UI button)
 ```
+
+---
+
+## Building from source
+
+To build the desktop app, clone the [source repository](https://github.com/ElianMoirtide/LOTRO-TTS) and install the .NET 10 SDK. From the repository root, run `scripts\bat\build_gui.bat` on Windows or `bash scripts/sh/build_gui.sh` on Linux. The desktop source code and build scripts are available only in the repository. Release ZIPs include the compiled app.
 
 ---
 

@@ -2,9 +2,7 @@
 setlocal
 cd /d "%~dp0..\.."
 
-echo ========================================================
-echo LOTRO-TTS Offline Zone Pre-Generator (OGG/Opus)
-echo ========================================================
+echo Generate LOTRO-TTS audio for a zone
 echo.
 
 set "PYTHON_EXE="

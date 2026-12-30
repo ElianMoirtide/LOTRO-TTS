@@ -4,9 +4,7 @@ set -e
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR/../.."
 
-echo "========================================================"
 echo "LOTRO-TTS Source XML Updater"
-echo "========================================================"
 echo ""
 
 PYTHON_EXE=""
@@ -25,7 +23,7 @@ fi
 
 echo "Python: $PYTHON_EXE"
 echo ""
-echo "Updating source files from GitHub..."
+echo "Updating source files from GitHub"
 echo ""
 
 "$PYTHON_EXE" scripts/update_sources.py --generate-db "$@"

@@ -1396,7 +1396,7 @@ class LotroPipelineService:
             interrupted = False
             last_status_emit = 0.0
 
-            logger.info(f"[IDLE PREGEN] Starting background pre-generation for '{zone_name}' ({total_rows} dialogues)...")
+            logger.info(f"[IDLE PREGEN] Starting background pre-generation for '{zone_name}' ({total_rows} dialogues)")
             self._emit_gui_event(
                 "PREGEN_STATUS",
                 {
@@ -1620,7 +1620,7 @@ class LotroPipelineService:
         if not self._async_preview:
             self._save_last_scan_screenshot(screen_img, scan_id)
         ocr_lang = active_client_lang.upper()
-        logger.info(f"Scanning screen for quest / instance dialog (OCR lang: {ocr_lang})...")
+        logger.info(f"Scanning screen for quest / instance dialog (OCR lang: {ocr_lang})")
         with self._ocr_lock:
             if self._is_canceled(expected_gen, expected_epoch, expected_item_id):
                 return None
@@ -1788,7 +1788,7 @@ class LotroPipelineService:
                     continue
 
                 if not resolved:
-                    self._emit_overlay("toast", message="No quest detected — try again", duration=3.2, is_error=True)
+                    self._emit_overlay("toast", message="No quest detected. Try again.", duration=3.2, is_error=True)
                     continue
 
                 final_text, speaker_target, out_lang = resolved
@@ -1828,7 +1828,7 @@ class LotroPipelineService:
                     with self._pending_display_lock:
                         self._queued_display_entries = [e for e in self._queued_display_entries if e[0] != job_id]
                     self._emit_overlay("toast", message="Queue full (10 items)", duration=3.0, is_error=True)
-                    logger.warning("Dialogue queue is full (10 items) - wait for playback or press Pause to clear.")
+                    logger.warning("Dialogue queue is full (10 items). Wait for playback or press Pause to clear.")
             except Exception as e:
                 logger.error(f"Error in OCR resolver worker: {e}")
             finally:
@@ -1876,11 +1876,11 @@ class LotroPipelineService:
         try:
             if self.narrator_mode:
                 logger.info(
-                    f"Speaking text ({len(final_text)} chars) for '{speaker_target}' in [NARRATOR MODE] (Voice: {self.narrator_voice}) in '{active_tts_lang}'..."
+                    f"Speaking text ({len(final_text)} chars) for '{speaker_target}' in [NARRATOR MODE] (Voice: {self.narrator_voice}) in '{active_tts_lang}'"
                 )
             else:
                 logger.info(
-                    f"Speaking text ({len(final_text)} chars) for NPC '{speaker_target}' in '{active_tts_lang}'..."
+                    f"Speaking text ({len(final_text)} chars) for NPC '{speaker_target}' in '{active_tts_lang}'"
                 )
             speak_kwargs: Dict[str, Any] = {"lang": active_tts_lang, "wait": True}
             if getattr(self, "gui_ipc", False) and extra_meta:
@@ -2037,7 +2037,7 @@ class LotroPipelineService:
                 f"TTS Lang: {active_tts_lang.upper()} | Target: '{target_name}'"
             )
             try:
-                logger.info("Capturing screen...")
+                logger.info("Capturing screen")
                 screen_img = self.capture_screen()
                 logger.debug("[PERF] Capture %.0f ms", (time.monotonic() - now) * 1000)
             except Exception as e:
@@ -2052,7 +2052,7 @@ class LotroPipelineService:
                 self._scan_seq += 1
                 scan_id = self._scan_seq
             with self._pending_display_lock:
-                self._pending_ocr_entries.append((scan_id, "Scanning...", ""))
+                self._pending_ocr_entries.append((scan_id, "Scanning", ""))
             self._sync_overlay_queue()
             try:
                 self._ocr_pending_queue.put_nowait((
@@ -2064,8 +2064,8 @@ class LotroPipelineService:
                 with self._pending_display_lock:
                     self._pending_ocr_entries = [e for e in self._pending_ocr_entries if e[0] != scan_id]
                 self._sync_overlay_queue()
-                self._emit_overlay("toast", message="Queue full — please wait", duration=3.0, is_error=True)
-                logger.warning("Dialogue queue is full (15 items) - wait for playback or press Pause to clear.")
+                self._emit_overlay("toast", message="Queue full. Please wait.", duration=3.0, is_error=True)
+                logger.warning("Dialogue queue is full (15 items). Wait for playback or press Pause to clear.")
             return
 
         # Stop/replay may have invalidated this frame while the OS was capturing.
@@ -2079,7 +2079,7 @@ class LotroPipelineService:
             self._is_scanning = True
 
         if self.speaker and (self._is_speaking or self.speaker.is_speaking()):
-            logger.info("Interrupting previous speech for new dialogue trigger...")
+            logger.info("Interrupting previous speech for new dialogue trigger")
             self.speaker.stop()
 
         resolved = None
@@ -2100,7 +2100,7 @@ class LotroPipelineService:
                     self._is_scanning = False
 
         if not resolved:
-            self._emit_overlay("toast", message="No quest detected — try again", duration=3.2, is_error=True)
+            self._emit_overlay("toast", message="No quest detected. Try again.", duration=3.2, is_error=True)
             return
 
         final_text, speaker_target, out_lang = resolved
@@ -2129,7 +2129,7 @@ class LotroPipelineService:
                         "replay_job", self._queue_epoch, final_text, speaker_target, out_lang,
                     ))
                 except queue.Full:
-                    logger.warning("Dialogue queue is full (10 items) - cannot queue replay right now.")
+                    logger.warning("Dialogue queue is full (10 items). Cannot queue replay right now.")
             return
 
         with self._lock:
@@ -2140,7 +2140,7 @@ class LotroPipelineService:
             self._drain_dialogue_queue()
         if self.speaker:
             self.speaker.stop()
-        logger.info(f"Replaying last dialogue for '{speaker_target}'...")
+        logger.info(f"Replaying last dialogue for '{speaker_target}'")
         threading.Thread(
             target=self._speak_resolved_dialogue,
             args=(final_text, speaker_target, out_lang),
@@ -2583,20 +2583,20 @@ class LotroPipelineService:
                         self._idle_pregen_cancel.set()
                         logger.info("[IDLE PREGEN] Disabled live via GUI.")
                     elif cmd in ("QUIT", "EXIT"):
-                        logger.info(f"GUI IPC {cmd} received; shutting down LOTRO-TTS Service cleanly...")
+                        logger.info(f"GUI IPC {cmd} received; shutting down LOTRO-TTS Service cleanly")
                         self._shutdown_event.set()
                         return
             except Exception:
                 pass
             if not self._shutdown_event.is_set():
-                logger.info("GUI IPC stdin closed; shutting down LOTRO-TTS Service cleanly...")
+                logger.info("GUI IPC stdin closed; shutting down LOTRO-TTS Service cleanly")
                 self._shutdown_event.set()
 
         threading.Thread(target=ipc_loop, daemon=True).start()
 
     def watch_script_log(self, poll_interval: float = 0.03):
         """Watches Script.log for read requests and character info."""
-        logger.info(f"Watching '{self.script_log_path}' for plugin triggers...")
+        logger.info(f"Watching '{self.script_log_path}' for plugin triggers")
 
         self.start_keyboard_listener()
         if self.enable_mouse:
@@ -2614,7 +2614,7 @@ class LotroPipelineService:
                         last_uipi_check = now
                         self.check_lotro_elevation_mismatch(check_foreground_only=True)
                         if self.gui_ipc and not self._is_gui_parent_alive():
-                            logger.info("Parent LOTRO-TTS GUI process exited; shutting down LOTRO-TTS Service...")
+                            logger.info("Parent LOTRO-TTS GUI process exited; shutting down LOTRO-TTS Service")
                             self._shutdown_event.set()
                             break
 
@@ -2646,7 +2646,7 @@ class LotroPipelineService:
                         self.last_log_pos = 0
                     time.sleep(poll_interval)
                 except KeyboardInterrupt:
-                    logger.info("Stopping LOTRO-TTS Service...")
+                    logger.info("Stopping LOTRO-TTS Service")
                     self._shutdown_event.set()
                     break
                 except Exception as e:
@@ -2758,29 +2758,27 @@ def load_or_prompt_config(base_dir: Path, force_prompt: bool = False) -> tuple[s
                 if not force_prompt and game_lang in CLIENT_LANGUAGES and tts_lang in (*CLIENT_LANGUAGES, "it", "nl"):
                     return game_lang, tts_lang
         except Exception as e:
-            logger.warning(f"Invalid config.json ({e}), re-prompting configuration...")
+            logger.warning(f"Invalid config.json ({e}), re-prompting configuration")
 
-    print("\n" + "=" * 60)
-    print("           LOTRO-TTS Language Configuration")
-    print("=" * 60)
-    print("1. Which language is your LOTRO game client set to? (for OCR & Dialogs)")
-    print("   [1] English (en) - Default")
+    print("LOTRO-TTS language settings")
+    print("1. Which language does your LOTRO client use?")
+    print("   [1] English (en), default")
     print("   [2] German (de)")
     print("   [3] French (fr)")
-    print("   [4] Spanish (es) - LOTRO en Español")
-    choice_client = input("Select (1-4) [Default 1]: ").strip().lower()
+    print("   [4] Spanish (es), LOTRO en Español")
+    choice_client = input("Enter 1 to 4 or press Enter for 1: ").strip().lower()
 
     client_map = {str(i): lang for i, lang in enumerate(CLIENT_LANGUAGES, 1)}
     game_lang = choice_client if choice_client in CLIENT_LANGUAGES else client_map.get(choice_client, "en")
 
-    print("\n2. In which language do you want dialogue to be read aloud (TTS)?")
-    print("   [1] English (en) - Native Voice")
-    print("   [2] German (de) - Native Voice")
-    print("   [3] French (fr) - Native Voice")
-    print("   [4] Spanish (es) - Spanish Quest Text")
-    print("   [5] Italian (it) - Translated Quest Text via Voice Cloning")
-    print("   [6] Dutch (nl) - Translated Quest Text via Voice Cloning")
-    choice_tts = input("Select (1-6) [Default 1]: ").strip().lower()
+    print("\n2. Which language should LOTRO-TTS speak?")
+    print("   [1] English (en), native voice")
+    print("   [2] German (de), native voice")
+    print("   [3] French (fr), native voice")
+    print("   [4] Spanish (es), Spanish quest text")
+    print("   [5] Italian (it), translated quest text with voice cloning")
+    print("   [6] Dutch (nl), translated quest text with voice cloning")
+    choice_tts = input("Enter 1 to 6 or press Enter for 1: ").strip().lower()
 
     tts_map = {
         "1": "en",
@@ -2809,7 +2807,6 @@ def load_or_prompt_config(base_dir: Path, force_prompt: bool = False) -> tuple[s
     except Exception as e:
         print(f"Notice: Could not save config.json: {e}")
 
-    print("=" * 60 + "\n")
     return game_lang, tts_lang
 
 

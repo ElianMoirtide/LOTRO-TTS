@@ -160,7 +160,7 @@ namespace LotroTtsGui
             };
             lblProgressStatus = new TextBlock
             {
-                Text = "Downloading update...",
+                Text = "Downloading update",
                 FontSize = 12,
                 TextWrapping = TextWrapping.Wrap,
                 Foreground = textLight,
@@ -258,7 +258,7 @@ namespace LotroTtsGui
             btnClose.IsEnabled = false;
             pnlProgress.IsVisible = true;
             lblProgressStatus.Foreground = textLight;
-            lblProgressStatus.Text = "Initiating download...";
+            lblProgressStatus.Text = "Starting download";
             progressBar.Value = 0;
 
             string tempDir = Path.Combine(baseDir, "_update_temp");
@@ -311,7 +311,7 @@ namespace LotroTtsGui
                 }
                 fileStream.Close();
 
-                lblProgressStatus.Text = "Unpacking update...";
+                lblProgressStatus.Text = "Unpacking update";
                 progressBar.Value = 95;
 
                 string payloadDir = extractDir;
@@ -335,7 +335,7 @@ namespace LotroTtsGui
                     }
                 }
 
-                lblProgressStatus.Text = "Checking the download and starting the updater...";
+                lblProgressStatus.Text = "Checking the download and starting the updater";
                 if (OperatingSystem.IsWindows())
                 {
                     if (Application.Current?.ApplicationLifetime is not IClassicDesktopStyleApplicationLifetime desktop)
@@ -375,14 +375,14 @@ BASE_DIR=""{baseDir}""
 PAYLOAD_DIR=""{payloadDir}""
 TEMP_FILE=""{downloadFile}""
 
-echo ""Waiting for LOTRO-TTS (PID $PID) to close...""
+echo ""Waiting for LOTRO-TTS process $PID to close""
 tail --pid=$PID -f /dev/null 2>/dev/null || sleep 2
 
-echo ""Applying update to $BASE_DIR...""
+echo ""Applying update to $BASE_DIR""
 
 # 1. If Python runtime update is included, update binaries & stdlib preserving site-packages
 if [ -d ""$PAYLOAD_DIR/python/linux64"" ]; then
-    echo ""Updating Python runtime environment (preserving installed TTS packages)...""
+    echo ""Updating Python and preserving installed packages""
     mkdir -p ""$BASE_DIR/python/linux64""
     [ -d ""$PAYLOAD_DIR/python/linux64/bin"" ] && cp -rf ""$PAYLOAD_DIR/python/linux64/bin"" ""$BASE_DIR/python/linux64/""
     [ -d ""$PAYLOAD_DIR/python/linux64/include"" ] && cp -rf ""$PAYLOAD_DIR/python/linux64/include"" ""$BASE_DIR/python/linux64/""
@@ -427,7 +427,7 @@ chmod +x ""$BASE_DIR/LOTRO-TTS"" 2>/dev/null
 rm -rf ""$BASE_DIR/_update_temp""
 [ -f ""$TEMP_FILE"" ] && rm -f ""$TEMP_FILE""
 
-echo ""Restarting LOTRO-TTS...""
+echo ""Restarting LOTRO-TTS""
 sleep 1
 nohup ""$BASE_DIR/LOTRO-TTS"" >/dev/null 2>&1 &
 rm -- ""$0""

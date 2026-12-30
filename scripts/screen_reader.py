@@ -1480,7 +1480,7 @@ class LotroScreenReader:
                 score += min(18.0, len(body_lines) * 6.0)
 
             # Penalize if another non-noise box sits between candidate b and the dialog's top anchor
-            # (level/objective header when present, otherwise the first dialogue body line — never body_top + 1000).
+            # (level/objective header when present, otherwise the first dialogue body line, never body_top + 1000).
             if not b_is_body_first_line:
                 top_anchors = [a["y_min"] for a in local_levels] + [a["y_min"] for a in local_objs]
                 if not top_anchors and body_lines:

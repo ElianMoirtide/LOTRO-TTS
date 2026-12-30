@@ -4,9 +4,7 @@ set -e
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR/../.."
 
-echo "========================================================"
-echo "LOTRO-TTS NPC Race Scraper (lotro-wiki.com)"
-echo "========================================================"
+echo "Reading NPC races from lotro-wiki.com"
 echo ""
 
 PYTHON_EXE=""
@@ -25,8 +23,8 @@ fi
 
 echo "Python: $PYTHON_EXE"
 echo ""
-echo "Starting scrape_npc_races.py..."
-echo "[NOTE] You can cancel at any time with Ctrl+C."
+echo "Starting scrape_npc_races.py"
+echo "[NOTE] Press Ctrl+C to cancel."
 echo ""
 
 "$PYTHON_EXE" scripts/scrape_npc_races.py "$@"

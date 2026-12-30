@@ -2,9 +2,7 @@
 setlocal
 cd /d "%~dp0..\.."
 
-echo ========================================================
-echo LOTRO-TTS NPC Race Scraper (lotro-wiki.com)
-echo ========================================================
+echo Reading NPC races from lotro-wiki.com
 echo.
 
 set "PYTHON_EXE="
@@ -24,8 +22,8 @@ if not defined PYTHON_EXE (
 
 echo Python: "%PYTHON_EXE%"
 echo.
-echo Starting scrape_npc_races.py...
-echo [NOTE] You can cancel at any time with Ctrl+C.
+echo Starting scrape_npc_races.py
+echo [NOTE] Press Ctrl+C to cancel.
 echo.
 
 "%PYTHON_EXE%" "scripts\scrape_npc_races.py" %*

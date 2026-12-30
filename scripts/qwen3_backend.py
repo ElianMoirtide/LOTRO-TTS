@@ -476,7 +476,7 @@ class AudioCppBackend(BaseQwen3Backend):
             existing_ld = env.get("LD_LIBRARY_PATH", "")
             env["LD_LIBRARY_PATH"] = os.pathsep.join(lib_dirs + ([existing_ld] if existing_ld else []))
 
-        print(f"[Qwen3-TTS] Starting audio.cpp server ({self.hw_backend}) on 127.0.0.1:{self.port}...")
+        print(f"[Qwen3-TTS] Starting audio.cpp server ({self.hw_backend}) on 127.0.0.1:{self.port}")
         self._proc = subprocess.Popen(
             cmd,
             cwd=server_dir,
@@ -611,7 +611,7 @@ class AudioCppBackend(BaseQwen3Backend):
 
     def _ensure_server_running(self) -> None:
         if self._proc is None or self._proc.poll() is not None:
-            print("[Qwen3-TTS] audio.cpp server is not running; restarting automatically...", flush=True)
+            print("[Qwen3-TTS] audio.cpp server is not running; restarting automatically", flush=True)
             self._reset_http_conn()
             self._start_server()
 
@@ -828,7 +828,7 @@ class PyTorchQwenBackend(BaseQwen3Backend):
 
         self.model_id = HF_MODEL_IDS[self.model_size]
         self.device_label = f"PyTorch/{self.device} ({self.model_id}, {self.dtype})"
-        print(f"[Qwen3-TTS] Loading {self.device_label}...")
+        print(f"[Qwen3-TTS] Loading {self.device_label}")
 
         load_kwargs = {
             "device_map": self.device,
@@ -964,7 +964,7 @@ def create_qwen3_backend(
         try:
             return AudioCppBackend(base_dir, model_size=size, requested_device=requested_device, low_vram=low_vram)
         except Exception as e:
-            print(f"[Qwen3-TTS] audio.cpp initialization failed ({e}); checking PyTorch fallback...")
+            print(f"[Qwen3-TTS] audio.cpp initialization failed ({e}); checking PyTorch fallback")
             if not is_pytorch_qwen_available():
                 raise
 

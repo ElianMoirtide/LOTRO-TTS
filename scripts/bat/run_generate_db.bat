@@ -2,9 +2,7 @@
 setlocal
 cd /d "%~dp0..\.."
 
-echo ========================================================
 echo LOTRO-TTS SQLite Database Generator
-echo ========================================================
 echo.
 
 set "PYTHON_EXE="
@@ -24,7 +22,7 @@ if not defined PYTHON_EXE (
 
 echo Python: "%PYTHON_EXE%"
 echo.
-echo Starting generate_db.py...
+echo Starting generate_db.py
 echo.
 
 "%PYTHON_EXE%" "scripts\generate_db.py" %*

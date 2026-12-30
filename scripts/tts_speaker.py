@@ -1312,7 +1312,7 @@ class LotroSpeaker:
                 raise RuntimeError("qwen3_backend.py not found in scripts/.")
             print(
                 f"Initializing LOTRO-TTS Qwen3-TTS Engine on [{self.device}] ({profile_desc}) "
-                f"[backend={self.qwen_backend_choice}, model={self.qwen_model_size}]..."
+                f"[backend={self.qwen_backend_choice}, model={self.qwen_model_size}]"
             )
             self.qwen_backend = create_qwen3_backend(
                 base_dir=self.base_dir,
@@ -1328,7 +1328,7 @@ class LotroSpeaker:
             # when audiocpp_server and local OmniVoice weights are present (3x-4.2x faster, 1.32-1.87 GB VRAM).
             if OmniVoiceAudioCppBackend is not None and can_use_omnivoice_audiocpp(self.base_dir, self.device):
                 try:
-                    print(f"Initializing LOTRO-TTS OmniVoice (audio.cpp GPU) on [{self.device}] ({profile_desc})...")
+                    print(f"Initializing LOTRO-TTS OmniVoice (audio.cpp GPU) on [{self.device}] ({profile_desc})")
                     self.omnivoice_acpp = OmniVoiceAudioCppBackend(
                         base_dir=self.base_dir,
                         requested_device=self.device,
@@ -1351,7 +1351,7 @@ class LotroSpeaker:
                 except ImportError as exc:
                     raise RuntimeError("omnivoice is not installed. Run 'Setup AI Environment' for OmniVoice.") from exc
 
-                print(f"Initializing LOTRO-TTS OmniVoice Engine on [{self.device}] ({profile_desc})...")
+                print(f"Initializing LOTRO-TTS OmniVoice Engine on [{self.device}] ({profile_desc})")
 
                 if self.device == "cuda":
                     # On AMD ROCm, route convolutions through PyTorch's own kernels instead of MIOpen.
@@ -1551,7 +1551,7 @@ class LotroSpeaker:
             active_libs = set(self._get_target_voice_libraries())
 
             if getattr(self, "tts_engine", "omnivoice") == "qwen3" and getattr(self, "qwen_backend", None) is not None:
-                print(f"Pre-warming Qwen3-TTS engine ({self.qwen_backend.device_label})...")
+                print(f"Pre-warming Qwen3-TTS engine ({self.qwen_backend.device_label})")
                 warmed = False
                 for l, narr_id in narrator_defaults:
                     if l in active_libs and l in self.indices and narr_id in self.by_voice_id.get(l, {}):
@@ -1571,7 +1571,7 @@ class LotroSpeaker:
                 return
 
             if getattr(self, "omnivoice_acpp", None) is not None:
-                print(f"Pre-warming OmniVoice GPU engine ({self.omnivoice_acpp.device_label})...")
+                print(f"Pre-warming OmniVoice GPU engine ({self.omnivoice_acpp.device_label})")
                 warmed = False
                 for l, narr_id in narrator_defaults:
                     if l in active_libs and l in self.indices and narr_id in self.by_voice_id.get(l, {}):
@@ -1590,7 +1590,7 @@ class LotroSpeaker:
                 print("OmniVoice GPU engine pre-warmed and narrator voices ready for instant playback!")
                 return
 
-            print(f"Pre-warming OmniVoice engine kernels on [{self.device}]...")
+            print(f"Pre-warming OmniVoice engine kernels on [{self.device}]")
             _ = self.model.generate(
                 text="Greetings.",
                 language="en",
@@ -3320,7 +3320,7 @@ class LotroSpeaker:
 
                     # 1. AUDIO CACHE HIT
                     if hit_file is not None:
-                        print(f"[{lang.upper()}] [AUDIO CACHE HIT] Playing cached audio instantly for '{npc_name}'...")
+                        print(f"[{lang.upper()}] [AUDIO CACHE HIT] Playing cached audio instantly for '{npc_name}'")
                         timings = None
                         if sub_file.exists():
                             try:
@@ -3360,9 +3360,9 @@ class LotroSpeaker:
                         return hit_file
 
                     if use_narrator_mode:
-                        print(f"[{lang.upper()}] [NARRATOR MODE] Speaking for '{npc_name}' using narrator voice '{voice_id}'...")
+                        print(f"[{lang.upper()}] [NARRATOR MODE] Speaking for '{npc_name}' using narrator voice '{voice_id}'")
                     else:
-                        print(f"[{lang.upper()}] Speaking for '{npc_name}' as {category} using template {voice_id}...")
+                        print(f"[{lang.upper()}] Speaking for '{npc_name}' as {category} using template {voice_id}")
                     print(f"  Piper voice: {voice_id}" if self.tts_engine == "piper" else f"  Reference audio: {ref_audio.name}")
 
                     if self._active_stop_event.is_set():

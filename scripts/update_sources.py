@@ -201,9 +201,9 @@ def download_file(url: str, target_path: Path, cached_etag: str | None, force: b
 
             size_str = format_bytes(total_bytes) if total_bytes else "unknown size"
             if not is_parallel:
-                print(f"  Downloading {target_path.name} ({size_str})...")
+                print(f"  Downloading {target_path.name} ({size_str})")
             else:
-                logger.info(f"  Downloading {target_path.name} ({size_str})...")
+                logger.info(f"  Downloading {target_path.name} ({size_str})")
 
             with open(temp_path, "wb") as f_out:
                 while True:
@@ -257,7 +257,7 @@ def update_all(src_dir: Path, force: bool = False, generate_db: bool = False, wo
     """Updates all source XML & JSON data files in parallel using a thread pool."""
     start_time = time.time()
     base_dir = src_dir.parent
-    logger.info("Starting LOTRO source XML & JSON data update...")
+    logger.info("Updating LOTRO XML and JSON data")
     logger.info(f"Target directory: {src_dir}")
     logger.info(f"Parallel download threads: {workers}")
 
@@ -285,7 +285,7 @@ def update_all(src_dir: Path, force: bool = False, generate_db: bool = False, wo
         with etags_lock:
             cached_etag = get_cached_etag(item)
 
-        logger.info(f"[{idx}/{total_files}] Checking {name}...")
+        logger.info(f"[{idx}/{total_files}] Checking {name}")
         was_updated, new_etag = download_file(
             url, target, cached_etag, force=force, is_parallel=(workers > 1), optional=bool(item.get("optional"))
         )
@@ -315,7 +315,7 @@ def update_all(src_dir: Path, force: bool = False, generate_db: bool = False, wo
 
     if generate_db or updated_count > 0:
         if generate_db:
-            logger.info("Automatically regenerating SQLite database...")
+            logger.info("Automatically regenerating SQLite database")
             # Import and call generate_db directly if present
             try:
                 scripts_dir = Path(__file__).resolve().parent

@@ -99,7 +99,7 @@ def ensure_sources_available(src_dir: Path):
 
     if missing:
         logger.info(f"Essential source XML file(s) missing ({', '.join(missing)}) in '{src_dir}'.")
-        logger.info("Automatically downloading latest XML sources from LotroCompanion repository...")
+        logger.info("Automatically downloading latest XML sources from LotroCompanion repository")
         try:
             import update_sources
             update_sources.update_all(src_dir, force=False, generate_db=False)
@@ -473,7 +473,7 @@ def upgrade_quest_database(db_path: Path, base_dir: Path) -> dict:
         status["status"] == "schema_outdated" and status["schema_version"] is not None
         and status["schema_version"] < DB_SCHEMA_VERSION
     ):
-        logger.info("Upgrading quest database to schema v%d for multi-NPC quests...", DB_SCHEMA_VERSION)
+        logger.info("Upgrading quest database to schema v%d for multi-NPC quests", DB_SCHEMA_VERSION)
         generate_database(base_dir / "src", db_path, app_version=status["current_app_version"])
         status = check_database_status(db_path, base_dir=base_dir)
         if status["needs_rebuild"]:
@@ -584,7 +584,7 @@ def _build_database(conn, src_dir, output_db, app_version):
     from pack_catalog import PACK_DEFINITIONS, load_lotro_metadata, classify_quest_pack
 
     start_time = time.time()
-    logger.info("Starting LOTRO-TTS SQLite database generation...")
+    logger.info("Starting LOTRO-TTS SQLite database generation")
     # Performance tuning for fast bulk insert
     conn.execute("PRAGMA synchronous = OFF;")
     conn.execute("PRAGMA journal_mode = MEMORY;")
@@ -604,7 +604,7 @@ def _build_database(conn, src_dir, output_db, app_version):
     # -------------------------------------------------------------
     # 1. Parse localized NPC XML files (npc_de.xml, npc_en.xml, npc_fr.xml, npc_es.xml)
     # -------------------------------------------------------------
-    logger.info("Parsing localized NPC files (en, de, fr, es)...")
+    logger.info("Parsing localized NPC files (en, de, fr, es)")
     t0 = time.time()
     npc_localized_names: dict[str, dict[int, str]] = {"en": {}, "de": {}, "fr": {}, "es": {}}
 
@@ -630,7 +630,7 @@ def _build_database(conn, src_dir, output_db, app_version):
     # -------------------------------------------------------------
     # 2. Parse NPC.xml and prepare NPCs table rows
     # -------------------------------------------------------------
-    logger.info("Parsing NPC.xml...")
+    logger.info("Parsing NPC.xml")
     t0 = time.time()
     npc_file = find_file_case_insensitive(npc_dir, "npc.xml")
     if not npc_file.exists():
@@ -732,7 +732,7 @@ def _build_database(conn, src_dir, output_db, app_version):
     # -------------------------------------------------------------
     # 3. Parse localized Quests XML files (quests_de.xml, quests_en.xml, quests_fr.xml, quests_es.xml)
     # -------------------------------------------------------------
-    logger.info("Parsing localized Quest files (en, de, fr, es)...")
+    logger.info("Parsing localized Quest files (en, de, fr, es)")
     t0 = time.time()
     quest_labels: dict[str, dict[str, str]] = {"en": {}, "de": {}, "fr": {}, "es": {}}
 
@@ -766,7 +766,7 @@ def _build_database(conn, src_dir, output_db, app_version):
         f"{len(meta['regions'])} regions, {len(meta['webstore'])} store items"
     )
 
-    logger.info("Parsing quests.xml...")
+    logger.info("Parsing quests.xml")
     t0 = time.time()
     quests_file = find_file_case_insensitive(quests_dir, "quests.xml")
     if not quests_file.exists():
@@ -1022,7 +1022,7 @@ def _build_database(conn, src_dir, output_db, app_version):
     # -------------------------------------------------------------
     # 5. Insert rows into SQLite
     # -------------------------------------------------------------
-    logger.info("Writing data to SQLite database...")
+    logger.info("Writing data to SQLite database")
     t0 = time.time()
     cur = conn.cursor()
     cur.executemany(
@@ -1049,7 +1049,7 @@ def _build_database(conn, src_dir, output_db, app_version):
     # -------------------------------------------------------------
     # 6. Verify Foreign Key constraints
     # -------------------------------------------------------------
-    logger.info("Validating Foreign Key constraints...")
+    logger.info("Validating Foreign Key constraints")
     cur.execute("PRAGMA foreign_key_check;")
     fk_violations = cur.fetchall()
     if fk_violations:
@@ -1076,7 +1076,7 @@ def _build_database(conn, src_dir, output_db, app_version):
     cur.executemany("INSERT OR REPLACE INTO Meta (key, value) VALUES (?, ?)", meta_rows)
     conn.execute(f"PRAGMA user_version = {DB_SCHEMA_VERSION};")
 
-    logger.info("Creating database indexes...")
+    logger.info("Creating database indexes")
     t0 = time.time()
     create_indexes(conn)
     create_opening_index(conn)

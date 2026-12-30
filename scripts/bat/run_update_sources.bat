@@ -2,9 +2,7 @@
 setlocal
 cd /d "%~dp0..\.."
 
-echo ========================================================
 echo LOTRO-TTS Source XML Updater
-echo ========================================================
 echo.
 
 set "PYTHON_EXE="
@@ -24,7 +22,7 @@ if not defined PYTHON_EXE (
 
 echo Python: "%PYTHON_EXE%"
 echo.
-echo Updating source files from GitHub...
+echo Updating source files from GitHub
 echo.
 
 "%PYTHON_EXE%" "scripts\update_sources.py" --generate-db %*

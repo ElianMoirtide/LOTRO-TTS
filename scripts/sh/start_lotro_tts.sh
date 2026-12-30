@@ -7,17 +7,14 @@ cd "$SCRIPT_DIR/../.."
 PYTHON_EXE="python/linux64/bin/python3"
 
 if [ ! -f "$PYTHON_EXE" ]; then
-    echo "[ERROR] Standalone Python not found at: $PYTHON_EXE"
-    echo "Please run scripts/sh/setup_tts.sh first!"
+    echo "[ERROR] Standalone Python not found at $PYTHON_EXE"
+    echo "Please run scripts/sh/setup_tts.sh first."
     exit 1
 fi
 
-echo "========================================================"
-echo "       LOTRO-TTS Background Service and Screenreader"
-echo "========================================================"
-echo "Watching The Lord of the Rings Online / Script.log..."
-echo "Trigger speech in-game via Plugin or Middle Mouse Button (Mouse 3)!"
+echo "LOTRO-TTS background service and screen reader"
+echo "Watching Script.log for LOTRO events"
+echo "Use the plugin or the middle mouse button to read a dialogue."
 echo "Tip: Run with --config to change your language settings."
-echo "========================================================"
 
 "$PYTHON_EXE" scripts/lotro_service.py "$@"

@@ -150,7 +150,7 @@ class LotroWikiScraper:
 
     def warm_up(self):
         """Warms up the session by visiting Main_Page and solving challenge if needed."""
-        logger.info("Connecting to lotro-wiki.com...")
+        logger.info("Connecting to lotro-wiki.com")
         self.get_html(f"{self.base_url}/wiki/Main_Page")
         if self._verified:
             logger.info("Session verified and ready.")
@@ -168,7 +168,7 @@ class LotroWikiScraper:
             d = C.get("d", 5)
             target = "0" * d
 
-            logger.info(f"Solving bot-sentry challenge (difficulty {d})...")
+            logger.info(f"Solving bot-sentry challenge (difficulty {d})")
             t0 = time.time()
             nonce = 0
             while True:
@@ -495,7 +495,7 @@ def update_database(db_path: Path, cache: dict[str, dict]):
         logger.error(f"Cannot update database: {db_path} not found.")
         return
 
-    logger.info("Applying scraped races to SQLite database...")
+    logger.info("Applying scraped races to SQLite database")
     t0 = time.time()
     conn = sqlite3.connect(db_path)
     conn.execute("PRAGMA synchronous = OFF;")
@@ -555,7 +555,7 @@ def import_ai_file(import_path: Path, cache_path: Path, db_path: Path):
         logger.error(f"Import file not found: {import_path}")
         return
 
-    logger.info(f"Importing AI resolutions from {import_path}...")
+    logger.info(f"Importing AI resolutions from {import_path}")
     cache = load_cache(cache_path)
     count = 0
 
@@ -655,7 +655,7 @@ def main():
         import_ai_file(args.import_file, args.cache, args.db)
         return
 
-    logger.info("Starting LOTRO-TTS NPC Race Scraper...")
+    logger.info("Starting LOTRO-TTS NPC Race Scraper")
     logger.info(f"Database: {args.db}")
     logger.info(f"Cache file: {args.cache}")
 
@@ -746,7 +746,7 @@ def main():
                 time.sleep(args.delay)
 
     except KeyboardInterrupt:
-        logger.info("\nScraping interrupted by user. Saving current progress...")
+        logger.info("\nScraping interrupted by user. Saving current progress")
     finally:
         save_cache(args.cache, cache)
         logger.info(f"Saved {len(cache)} entries to {args.cache}")
