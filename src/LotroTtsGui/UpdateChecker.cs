@@ -100,6 +100,30 @@ namespace LotroTtsGui
 
     public static class UpdateChecker
     {
+        internal static (string Name, string Url) FindPackage(JsonElement release, string tag, bool windows)
+        {
+            if (!release.TryGetProperty("assets", out var assets) || assets.ValueKind != JsonValueKind.Array)
+                return ("", "");
+
+            string platform = windows ? "Windows" : "Linux";
+            string package = $"LOTRO-TTS-{tag}-{platform}-x64";
+            (string, string) directExe = ("", "");
+            foreach (var asset in assets.EnumerateArray())
+            {
+                if (asset.TryGetProperty("state", out var state) && state.GetString() != "uploaded")
+                    continue;
+                string? name = asset.TryGetProperty("name", out var n) ? n.GetString() : null;
+                string? url = asset.TryGetProperty("browser_download_url", out var u) ? u.GetString() : null;
+                if (string.IsNullOrWhiteSpace(name) || string.IsNullOrWhiteSpace(url)) continue;
+                if (name.Equals(package + ".zip", StringComparison.OrdinalIgnoreCase))
+                    return (name, url);
+                if (windows && (name.Equals(package + ".exe", StringComparison.OrdinalIgnoreCase) ||
+                                name.Equals("LOTRO-TTS.exe", StringComparison.OrdinalIgnoreCase)))
+                    directExe = (name, url);
+            }
+            return directExe;
+        }
+
         public static async Task<UpdateInfo?> CheckForUpdateAsync(string currentVersion, bool includePrereleases = false)
         {
             try
@@ -151,72 +175,8 @@ namespace LotroTtsGui
                 string body = root.TryGetProperty("body", out var bodyElem) ? bodyElem.GetString() ?? "" : "";
                 string publishedAt = root.TryGetProperty("published_at", out var pubElem) ? pubElem.GetString() ?? "" : "";
                 string htmlUrl = root.TryGetProperty("html_url", out var htmlElem) ? htmlElem.GetString() ?? "" : "";
-                string zipUrl = root.TryGetProperty("zipball_url", out var zipElem) ? zipElem.GetString() ?? "" : "";
                 bool isPrerelease = root.TryGetProperty("prerelease", out var preElem) && preElem.GetBoolean();
-
-                string downloadUrl = "";
-                string downloadFileName = $"{tagName}.zip";
-                bool isDirectExe = false;
-
-                // Check for attached release assets first (.zip or .exe) with OS-specific matching
-                if (root.TryGetProperty("assets", out var assetsElem) && assetsElem.ValueKind == JsonValueKind.Array)
-                {
-                    string fallbackUrl = "";
-                    string fallbackFileName = "";
-                    bool fallbackDirectExe = false;
-                    bool isWin = OperatingSystem.IsWindows();
-
-                    foreach (var asset in assetsElem.EnumerateArray())
-                    {
-                        string aName = asset.TryGetProperty("name", out var an) ? an.GetString() ?? "" : "";
-                        string aUrl = asset.TryGetProperty("browser_download_url", out var au) ? au.GetString() ?? "" : "";
-                        if (string.IsNullOrEmpty(aUrl)) continue;
-
-                        bool isZip = aName.EndsWith(".zip", StringComparison.OrdinalIgnoreCase);
-                        bool isExe = aName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase);
-                        if (!isZip && !isExe) continue;
-
-                        string lower = aName.ToLowerInvariant();
-                        bool isWinAsset = lower.Contains("win") || isExe;
-                        bool isLinuxAsset = lower.Contains("linux") || lower.Contains("lin64");
-
-                        // 1. Prioritize exact matching OS asset
-                        if (isWin && isWinAsset)
-                        {
-                            downloadUrl = aUrl;
-                            downloadFileName = aName;
-                            isDirectExe = isExe;
-                            break;
-                        }
-                        else if (!isWin && isLinuxAsset)
-                        {
-                            downloadUrl = aUrl;
-                            downloadFileName = aName;
-                            isDirectExe = false;
-                            break;
-                        }
-
-                        // 2. Generic fallback if asset does not specify OS
-                        if (string.IsNullOrEmpty(fallbackUrl) && !isWinAsset && !isLinuxAsset)
-                        {
-                            fallbackUrl = aUrl;
-                            fallbackFileName = aName;
-                            fallbackDirectExe = isExe;
-                        }
-                    }
-
-                    if (string.IsNullOrEmpty(downloadUrl) && !string.IsNullOrEmpty(fallbackUrl))
-                    {
-                        downloadUrl = fallbackUrl;
-                        downloadFileName = fallbackFileName;
-                        isDirectExe = fallbackDirectExe;
-                    }
-                }
-
-                if (string.IsNullOrEmpty(downloadUrl))
-                {
-                    downloadUrl = zipUrl;
-                }
+                var (downloadFileName, downloadUrl) = FindPackage(root, tagName, OperatingSystem.IsWindows());
 
                 bool isNewer = CompareVersions(tagName, currentVersion) > 0;
 
@@ -229,7 +189,7 @@ namespace LotroTtsGui
                     HtmlUrl = htmlUrl,
                     DownloadUrl = downloadUrl,
                     DownloadFileName = downloadFileName,
-                    IsDirectExe = isDirectExe,
+                    IsDirectExe = downloadFileName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase),
                     IsNewer = isNewer,
                     IsPrerelease = isPrerelease
                 };

@@ -6,9 +6,9 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Target Release Tag (e.g. v2.0, or leave empty for latest)'
-        required: false
-        default: ''
+        description: 'Release tag matching the selected revision, for example v2.0'
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -16,33 +16,50 @@ permissions:
 jobs:
   package:
     runs-on: ubuntu-latest
+    env:
+      TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.tag_name }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
+      - name: Validate release tag and source revision
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+(\.[0-9]+)?(-(alpha|beta|rc)[0-9]+)?$ ]]; then
+            echo "A version tag such as v2.0 is required." >&2
+            exit 1
+          fi
+          if git show-ref --verify --quiet "refs/tags/$TAG" &&
+             [[ "$(git rev-parse "refs/tags/$TAG^{commit}")" != "$(git rev-parse HEAD)" ]]; then
+            echo "The existing tag points to another commit. Select the matching tag." >&2
+            exit 1
+          fi
+          python3 - <<'PY'
+          import os, re, xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          tag = os.environ["TAG"]
+          gui = Path("src/LotroTtsGui")
+          project = ET.parse(gui / "LotroTtsGui.csproj")
+          versions = {
+              "desktop": re.search(r'const string AppVersion = "([^"]+)"', (gui / "MainWindow.cs").read_text())[1],
+              "executable": "v" + project.findtext(".//InformationalVersion", ""),
+              "plugin": ET.parse("src/plugins/TTS/TTS.plugin").findtext(".//Version"),
+              "database": re.search(r'DEFAULT_APP_VERSION = "([^"]+)"', Path("scripts/generate_db.py").read_text())[1],
+              "service": re.search(r'"version":\s*"([^"]+)"', Path("scripts/lotro_service.py").read_text())[1],
+          }
+          for component, version in versions.items():
+              if version != tag:
+                  raise SystemExit(f"{component} version {version} does not match {tag}")
+          PY
+
       - name: Install 7-Zip for Maximum Compression
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq p7zip-full
-
-      - name: Determine tag name
-        id: vars
-        run: |
-          INPUT_TAG="${{ github.event.inputs.tag_name }}"
-          EVENT_TAG="${{ github.event.release.tag_name }}"
-
-          if [ -n "${INPUT_TAG}" ]; then
-            TAG="${INPUT_TAG}"
-          elif [ -n "${EVENT_TAG}" ]; then
-            TAG="${EVENT_TAG}"
-          else
-            TAG=$(git describe --tags --abbrev=0 2>/dev/null || git describe --tags --always)
-          fi
-
-          echo "TAG=${TAG}" >> $GITHUB_ENV
-          echo "Selected package tag ${TAG}"
 
       - name: Setup .NET 10
         uses: actions/setup-dotnet@v4
@@ -150,7 +167,7 @@ jobs:
               notes="$RUNNER_TEMP/default-notes.md"
               echo "Automated release packages for ${TAG}." > "$notes"
             fi
-            gh release create "${TAG}" \
+            gh release create "${TAG}" --target "$GITHUB_SHA" \
               dist/LOTRO-TTS-${TAG}-Windows-x64.zip \
               dist/LOTRO-TTS-${TAG}-Linux-x64.zip \
               --title "LOTRO-TTS ${TAG}" \

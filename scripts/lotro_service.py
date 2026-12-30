@@ -468,7 +468,7 @@ class LotroPipelineService:
 
         logger.info(f"Compute Profile: {profile_desc}")
         from generate_db import upgrade_quest_database
-        db_status = upgrade_quest_database(self.db_path, base_dir)
+        db_status = upgrade_quest_database(self.db_path, base_dir, validate_content=True)
         db_ver_label = db_status.get("built_app_version") or "unknown"
         if db_status.get("status") == "ready":
             logger.info(

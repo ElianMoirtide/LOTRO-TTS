@@ -26,6 +26,8 @@ echo Starting generate_db.py
 echo.
 
 "%PYTHON_EXE%" "scripts\generate_db.py" %*
+set "RESULT=%ERRORLEVEL%"
 
 echo.
 pause
+exit /b %RESULT%

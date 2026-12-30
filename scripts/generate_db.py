@@ -14,7 +14,6 @@ import logging
 import os
 import re
 import sqlite3
-import subprocess
 import sys
 import time
 import tempfile
@@ -26,6 +25,7 @@ from pathlib import Path
 # v4 stores every quest giver's dialogue and indexes their localized openings.
 DB_SCHEMA_VERSION = 4
 DEFAULT_APP_VERSION = "v2.0"
+LANGUAGES = ("en", "de", "fr", "es")
 
 # Add scripts directory to sys.path for embedded Python
 scripts_dir = Path(__file__).resolve().parent
@@ -81,36 +81,34 @@ def find_file_case_insensitive(parent: Path, filename: str) -> Path:
 
 
 def ensure_sources_available(src_dir: Path):
-    """
-    Checks if essential source XML files (quests.xml, npc.xml) are present.
-    If missing, automatically downloads them via update_sources.py.
-    """
-    npc_dir = find_dir_case_insensitive(src_dir, "npc")
-    quests_dir = find_dir_case_insensitive(src_dir, "quests")
+    """Fetch missing inputs once, including all client languages."""
+    def missing():
+        for group in ("npc", "quests"):
+            folder = find_dir_case_insensitive(src_dir, group)
+            for lang in ("", *LANGUAGES):
+                name = f"{group}_{lang}.xml" if lang else f"{group}.xml"
+                if not find_file_case_insensitive(folder, name).is_file():
+                    yield name
 
-    npc_file = find_file_case_insensitive(npc_dir, "npc.xml") if npc_dir.exists() else None
-    quests_file = find_file_case_insensitive(quests_dir, "quests.xml") if quests_dir.exists() else None
+    needed = set(missing())
+    if needed:
+        import update_sources
+        update_sources.update_all(src_dir, only=needed)
+        remaining = sorted(missing())
+        if remaining:
+            raise RuntimeError(f"Missing required sources: {', '.join(remaining)}")
 
+
+def missing_languages(conn: sqlite3.Connection) -> list[str]:
+    """Stop at the first usable row per column, including on startup."""
     missing = []
-    if not npc_file or not npc_file.exists():
-        missing.append("npc.xml")
-    if not quests_file or not quests_file.exists():
-        missing.append("quests.xml")
-
-    if missing:
-        logger.info(f"Essential source XML file(s) missing ({', '.join(missing)}) in '{src_dir}'.")
-        logger.info("Automatically downloading latest XML sources from LotroCompanion repository")
-        try:
-            import update_sources
-            update_sources.update_all(src_dir, force=False, generate_db=False)
-        except ImportError:
-            script_path = Path(__file__).resolve().parent / "update_sources.py"
-            if script_path.exists():
-                subprocess.run([sys.executable, str(script_path), "--src", str(src_dir)], check=True)
-            else:
-                logger.error("Could not find update_sources.py to download missing XML sources.")
-        except Exception as e:
-            logger.error(f"Failed to automatically download source XML files: {e}")
+    for lang in LANGUAGES:
+        for table, field in (("NPCs", "name"), ("Quests", "title"), ("Quest_Texts", "text")):
+            if not conn.execute(
+                f"SELECT 1 FROM {table} WHERE trim({field}_{lang}) <> '' LIMIT 1"
+            ).fetchone():
+                missing.append(f"{table} ({lang})")
+    return missing
 
 
 def create_schema(conn: sqlite3.Connection):
@@ -345,6 +343,8 @@ def check_database_status(
     src_dir: Path | None = None,
     base_dir: Path | None = None,
     app_version: str | None = None,
+    *,
+    validate_content: bool = True,
 ) -> dict:
     """
     Inspects data/lotro.db version metadata and source fingerprints to determine
@@ -405,10 +405,17 @@ def check_database_status(
             has_meta_table = True
             for k, v in cur.execute("SELECT key, value FROM Meta;").fetchall():
                 meta[str(k)] = str(v)
+            if validate_content and user_version == DB_SCHEMA_VERSION:
+                missing = missing_languages(conn)
+                if missing:
+                    result.update(ready=False, status="incomplete",
+                                  reason="Missing language data: " + ", ".join(missing))
+                    return result
     except Exception as e:
         result["status"] = "schema_outdated"
         result["needs_rebuild"] = True
         result["update_recommended"] = True
+        result["ready"] = False
         result["reason"] = f"Could not read database metadata: {e}"
         return result
     finally:
@@ -466,16 +473,16 @@ def check_database_status(
     return result
 
 
-def upgrade_quest_database(db_path: Path, base_dir: Path) -> dict:
-    """Upgrade an existing application database before opening long-lived readers."""
-    status = check_database_status(db_path, base_dir=base_dir)
-    if status["status"] == "legacy" or (
+def upgrade_quest_database(db_path: Path, base_dir: Path, *, validate_content: bool = False) -> dict:
+    """Migrate the schema. Runtime readers also request repair of missing languages."""
+    status = check_database_status(db_path, base_dir=base_dir, validate_content=validate_content)
+    if status["status"] in ("legacy", "incomplete") or (
         status["status"] == "schema_outdated" and status["schema_version"] is not None
         and status["schema_version"] < DB_SCHEMA_VERSION
     ):
-        logger.info("Upgrading quest database to schema v%d for multi-NPC quests", DB_SCHEMA_VERSION)
+        logger.info("Rebuilding quest database with schema v%d", DB_SCHEMA_VERSION)
         generate_database(base_dir / "src", db_path, app_version=status["current_app_version"])
-        status = check_database_status(db_path, base_dir=base_dir)
+        status = check_database_status(db_path, base_dir=base_dir, validate_content=validate_content)
         if status["needs_rebuild"]:
             raise RuntimeError(status["reason"])
     return status
@@ -491,8 +498,8 @@ def generate_database(src_dir: Path, output_db: Path, app_version: str | None = 
             _build_database(conn, src_dir, staging, app_version)
             if conn.execute("PRAGMA quick_check").fetchone() != ("ok",):
                 raise RuntimeError("New quest database failed integrity check")
-            if not conn.execute("SELECT 1 FROM Quest_Texts LIMIT 1").fetchone():
-                raise RuntimeError("No quest texts found")
+        if staging.stat().st_size <= 5 * 1024 * 1024:
+            raise RuntimeError("New quest database is too small to use")
         # Never attach an old uncheckpointed WAL to a new database.
         if output_db.exists() and Path(str(output_db) + "-wal").exists():
             with closing(sqlite3.connect(output_db, timeout=1)) as old:
@@ -580,6 +587,7 @@ def _backfill_missing_npc_metadata(
 
 
 def _build_database(conn, src_dir, output_db, app_version):
+    from update_sources import localized_labels
     from assign_voices import load_voice_pools, get_deterministic_voice_id
     from pack_catalog import PACK_DEFINITIONS, load_lotro_metadata, classify_quest_pack
 
@@ -608,21 +616,16 @@ def _build_database(conn, src_dir, output_db, app_version):
     t0 = time.time()
     npc_localized_names: dict[str, dict[int, str]] = {"en": {}, "de": {}, "fr": {}, "es": {}}
 
-    for lang in ["en", "de", "fr", "es"]:
+    for lang in LANGUAGES:
         lang_file = find_file_case_insensitive(npc_dir, f"npc_{lang}.xml")
-        if not lang_file.exists():
-            logger.warning(f"Localized NPC file not found: {lang_file}")
-            continue
 
         count = 0
-        for _, elem in ET.iterparse(lang_file, events=("end",)):
-            if elem.tag == "label":
-                key = elem.attrib.get("key", "")
-                # Only purely numeric keys are NPC IDs; keys with colons are titles
-                if key.isdigit():
-                    npc_localized_names[lang][int(key)] = clean_text(elem.attrib.get("value"))
-                    count += 1
-            elem.clear()
+        for elem in localized_labels(lang_file, lang):
+            key = elem.attrib.get("key", "")
+            # Only purely numeric keys are NPC IDs; keys with colons are titles
+            if key.isdigit():
+                npc_localized_names[lang][int(key)] = clean_text(elem.attrib.get("value"))
+                count += 1
         logger.info(f"  Loaded {count} NPC names for '{lang}' from {lang_file.name}")
 
     logger.info(f"Localized NPC names loaded in {time.time() - t0:.2f}s")
@@ -736,22 +739,17 @@ def _build_database(conn, src_dir, output_db, app_version):
     t0 = time.time()
     quest_labels: dict[str, dict[str, str]] = {"en": {}, "de": {}, "fr": {}, "es": {}}
 
-    for lang in ["en", "de", "fr", "es"]:
+    for lang in LANGUAGES:
         lang_file = find_file_case_insensitive(quests_dir, f"quests_{lang}.xml")
-        if not lang_file.exists():
-            logger.warning(f"Localized Quest file not found: {lang_file}")
-            continue
 
         count = 0
-        for _, elem in ET.iterparse(lang_file, events=("end",)):
-            if elem.tag == "label":
-                k = elem.attrib.get("key", "")
-                v = clean_text(elem.attrib.get("value"))
-                stripped_k = strip_key_prefix(k)
-                if stripped_k:
-                    quest_labels[lang][stripped_k] = v
-                    count += 1
-            elem.clear()
+        for elem in localized_labels(lang_file, lang):
+            k = elem.attrib.get("key", "")
+            v = clean_text(elem.attrib.get("value"))
+            stripped_k = strip_key_prefix(k)
+            if stripped_k:
+                quest_labels[lang][stripped_k] = v
+                count += 1
         logger.info(f"  Loaded {count} labels for '{lang}' from {lang_file.name}")
 
     logger.info(f"Localized Quest labels loaded in {time.time() - t0:.2f}s")
@@ -1043,6 +1041,9 @@ def _build_database(conn, src_dir, output_db, app_version):
     cur.executemany("INSERT INTO NPCs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", npcs_dict.values())
     cur.executemany("INSERT INTO Quests VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", quests_rows)
     cur.executemany("INSERT INTO Quest_Texts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", quest_texts_dict.values())
+    missing = missing_languages(conn)
+    if missing:
+        raise RuntimeError("Missing language data: " + ", ".join(missing))
     conn.commit()
     logger.info(f"Database insertion completed in {time.time() - t0:.2f}s")
 
@@ -1155,7 +1156,11 @@ def main():
     if args.quiet:
         logger.setLevel(logging.WARNING)
 
-    generate_database(args.src, args.output, app_version=args.app_version)
+    try:
+        generate_database(args.src, args.output, app_version=args.app_version)
+    except Exception as exc:
+        logger.error("Database build failed: %s", exc)
+        sys.exit(1)
 
 
 if __name__ == "__main__":

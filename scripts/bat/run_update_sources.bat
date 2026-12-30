@@ -26,6 +26,8 @@ echo Updating source files from GitHub
 echo.
 
 "%PYTHON_EXE%" "scripts\update_sources.py" --generate-db %*
+set "RESULT=%ERRORLEVEL%"
 
 echo.
 pause
+exit /b %RESULT%

@@ -4088,7 +4088,8 @@ namespace LotroTtsGui
 
         private async void OnUpdateBadgeClicked(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
         {
-            if (latestUpdateInfo != null && latestUpdateInfo.IsNewer)
+            // Refresh the release assets when the previous check ran during packaging.
+            if (latestUpdateInfo != null && latestUpdateInfo.IsNewer && latestUpdateInfo.DownloadUrl.Length > 0)
             {
                 var dlg = new UpdateDialog(latestUpdateInfo, baseDir);
                 await dlg.ShowDialog(this);

@@ -2,8 +2,8 @@ using System;
 using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
+using System.Linq;
 using System.Net.Http;
-using System.Text;
 using System.Threading.Tasks;
 using Avalonia;
 using Avalonia.Controls;
@@ -11,7 +11,6 @@ using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Input;
 using Avalonia.Layout;
 using Avalonia.Media;
-using Avalonia.Threading;
 
 namespace LotroTtsGui
 {
@@ -233,6 +232,7 @@ namespace LotroTtsGui
                 Cursor = new Cursor(StandardCursorType.Hand)
             };
             btnClose.Click += (s, e) => Close();
+            Closing += (_, e) => { if (!btnClose.IsEnabled) e.Cancel = true; };
 
             buttonPanel.Children.Add(btnAutoUpdate);
             buttonPanel.Children.Add(btnOpenBrowser);
@@ -240,18 +240,20 @@ namespace LotroTtsGui
             Grid.SetRow(buttonPanel, 4);
             mainGrid.Children.Add(buttonPanel);
 
+            if (string.IsNullOrEmpty(updateInfo.DownloadUrl))
+            {
+                btnAutoUpdate.IsEnabled = false;
+                lblProgressStatus.Text = "The package for your system is not ready yet. Close this window and click the update button again in a few minutes.";
+                lblProgressStatus.Foreground = amberWarn;
+                progressBar.IsVisible = false;
+                pnlProgress.IsVisible = true;
+            }
             Content = mainGrid;
         }
 
         private async Task StartAutoUpdateAsync()
         {
-            if (string.IsNullOrEmpty(updateInfo.DownloadUrl))
-            {
-                lblProgressStatus.Text = "No download URL available. Please use 'Open in Browser'.";
-                lblProgressStatus.Foreground = amberWarn;
-                pnlProgress.IsVisible = true;
-                return;
-            }
+            if (string.IsNullOrEmpty(updateInfo.DownloadUrl)) return;
 
             btnAutoUpdate.IsEnabled = false;
             btnOpenBrowser.IsEnabled = false;
@@ -267,9 +269,11 @@ namespace LotroTtsGui
 
             try
             {
-                if (OperatingSystem.IsWindows())
-                    File.AppendAllText(Path.Combine(baseDir, "update.log"),
-                        $"[{DateTimeOffset.Now:O}] Downloading {updateInfo.TagName}{Environment.NewLine}");
+                File.AppendAllText(Path.Combine(baseDir, "update.log"),
+                    $"[{DateTimeOffset.Now:O}] Downloading {updateInfo.TagName}{Environment.NewLine}");
+                string previous = Path.Combine(tempDir, "previous");
+                if (Directory.Exists(previous) && Directory.EnumerateFiles(previous, "*", SearchOption.AllDirectories).Any())
+                    throw new IOException("Previous recovery files found. Check _update_temp/previous and update.log.");
                 if (Directory.Exists(tempDir))
                     Directory.Delete(tempDir, true);
                 Directory.CreateDirectory(tempDir);
@@ -326,7 +330,7 @@ namespace LotroTtsGui
                 {
                     ZipFile.ExtractToDirectory(downloadFile, extractDir);
 
-                    // Check for single top-level directory (standard GitHub release zipballs)
+                    // Also accept packages wrapped in a single directory.
                     string[] subDirs = Directory.GetDirectories(extractDir);
                     string[] directFiles = Directory.GetFiles(extractDir);
                     if (directFiles.Length == 0 && subDirs.Length == 1)
@@ -335,108 +339,31 @@ namespace LotroTtsGui
                     }
                 }
 
-                lblProgressStatus.Text = "Checking the download and starting the updater";
+                lblProgressStatus.Text = "Checking and installing the update";
+                if (Application.Current?.ApplicationLifetime is not IClassicDesktopStyleApplicationLifetime desktop)
+                    throw new InvalidOperationException("The app cannot shut down safely.");
                 if (OperatingSystem.IsWindows())
                 {
-                    if (Application.Current?.ApplicationLifetime is not IClassicDesktopStyleApplicationLifetime desktop)
-                        throw new InvalidOperationException("The app cannot shut down safely.");
                     await WindowsUpdate.StartAsync(baseDir, payloadDir, updateInfo.TagName);
-                    desktop.Shutdown();
                 }
                 else
                 {
-                    if (!File.Exists(Path.Combine(payloadDir, "LOTRO-TTS")))
-                        throw new InvalidDataException("This download does not contain the Linux app.");
-                    LaunchLinuxUpdater(payloadDir, downloadFile);
+                    await Task.Run(() => LinuxUpdate.Install(baseDir, payloadDir));
+                    desktop.Exit += (_, _) => LinuxUpdate.Restart(baseDir);
                 }
+                btnClose.IsEnabled = true;
+                desktop.Shutdown();
             }
             catch (Exception ex)
             {
-                if (OperatingSystem.IsWindows())
-                {
-                    try { File.AppendAllText(Path.Combine(baseDir, "update.log"), $"[{DateTimeOffset.Now:O}] {ex}{Environment.NewLine}"); }
-                    catch (Exception logError) { Debug.WriteLine(logError); }
-                }
+                try { File.AppendAllText(Path.Combine(baseDir, "update.log"), $"[{DateTimeOffset.Now:O}] {ex}{Environment.NewLine}"); }
+                catch (Exception logError) { Debug.WriteLine(logError); }
                 lblProgressStatus.Text = $"Update failed: {ex.Message}";
                 lblProgressStatus.Foreground = redStop;
                 btnAutoUpdate.IsEnabled = true;
                 btnOpenBrowser.IsEnabled = true;
                 btnClose.IsEnabled = true;
             }
-        }
-
-        private void LaunchLinuxUpdater(string payloadDir, string downloadFile)
-        {
-            int currentPid = Environment.ProcessId;
-            string shPath = Path.Combine(baseDir, "apply_update.sh");
-            string script = $@"#!/usr/bin/env bash
-PID={currentPid}
-BASE_DIR=""{baseDir}""
-PAYLOAD_DIR=""{payloadDir}""
-TEMP_FILE=""{downloadFile}""
-
-echo ""Waiting for LOTRO-TTS process $PID to close""
-tail --pid=$PID -f /dev/null 2>/dev/null || sleep 2
-
-echo ""Applying update to $BASE_DIR""
-
-# 1. If Python runtime update is included, update binaries & stdlib preserving site-packages
-if [ -d ""$PAYLOAD_DIR/python/linux64"" ]; then
-    echo ""Updating Python and preserving installed packages""
-    mkdir -p ""$BASE_DIR/python/linux64""
-    [ -d ""$PAYLOAD_DIR/python/linux64/bin"" ] && cp -rf ""$PAYLOAD_DIR/python/linux64/bin"" ""$BASE_DIR/python/linux64/""
-    [ -d ""$PAYLOAD_DIR/python/linux64/include"" ] && cp -rf ""$PAYLOAD_DIR/python/linux64/include"" ""$BASE_DIR/python/linux64/""
-    if [ -d ""$PAYLOAD_DIR/python/linux64/lib"" ]; then
-        mkdir -p ""$BASE_DIR/python/linux64/lib""
-        find ""$PAYLOAD_DIR/python/linux64/lib"" -mindepth 1 -maxdepth 1 ! -name 'site-packages' -exec cp -rf {{}} ""$BASE_DIR/python/linux64/lib/"" \;
-    fi
-fi
-
-# 2. Copy application files while preserving user config, DBs, cache, logs, and custom overrides
-if [ -f ""$BASE_DIR/src/npc/npc_races_custom.json"" ]; then
-    cp -f ""$BASE_DIR/src/npc/npc_races_custom.json"" ""$BASE_DIR/_custom_npc.tmp""
-fi
-if [ -f ""$BASE_DIR/data/pronunciation_custom.json"" ]; then
-    cp -f ""$BASE_DIR/data/pronunciation_custom.json"" ""$BASE_DIR/_custom_pron.tmp""
-fi
-if [ -f ""$BASE_DIR/data/lotro.db"" ]; then
-    cp -f ""$BASE_DIR/data/lotro.db"" ""$BASE_DIR/_lotro_db.tmp""
-fi
-if [ -f ""$BASE_DIR/data/translation_cache.db"" ]; then
-    cp -f ""$BASE_DIR/data/translation_cache.db"" ""$BASE_DIR/_translation_cache.tmp""
-fi
-find ""$PAYLOAD_DIR"" -mindepth 1 -maxdepth 1 ! -name 'python' ! -name 'engine' ! -name 'models' ! -name 'cache' ! -name 'config.json' ! -name 'lotro.db' ! -name 'translation_cache.db' ! -name '.git' ! -name 'logs' -exec cp -rf {{}} ""$BASE_DIR""/ \;
-if [ -f ""$BASE_DIR/_custom_npc.tmp"" ]; then
-    mkdir -p ""$BASE_DIR/src/npc""
-    mv -f ""$BASE_DIR/_custom_npc.tmp"" ""$BASE_DIR/src/npc/npc_races_custom.json""
-fi
-if [ -f ""$BASE_DIR/_custom_pron.tmp"" ]; then
-    mkdir -p ""$BASE_DIR/data""
-    mv -f ""$BASE_DIR/_custom_pron.tmp"" ""$BASE_DIR/data/pronunciation_custom.json""
-fi
-if [ -f ""$BASE_DIR/_lotro_db.tmp"" ]; then
-    mkdir -p ""$BASE_DIR/data""
-    mv -f ""$BASE_DIR/_lotro_db.tmp"" ""$BASE_DIR/data/lotro.db""
-fi
-if [ -f ""$BASE_DIR/_translation_cache.tmp"" ]; then
-    mkdir -p ""$BASE_DIR/data""
-    mv -f ""$BASE_DIR/_translation_cache.tmp"" ""$BASE_DIR/data/translation_cache.db""
-fi
-
-chmod +x ""$BASE_DIR/LOTRO-TTS"" 2>/dev/null
-rm -rf ""$BASE_DIR/_update_temp""
-[ -f ""$TEMP_FILE"" ] && rm -f ""$TEMP_FILE""
-
-echo ""Restarting LOTRO-TTS""
-sleep 1
-nohup ""$BASE_DIR/LOTRO-TTS"" >/dev/null 2>&1 &
-rm -- ""$0""
-";
-            File.WriteAllText(shPath, script.ReplaceLineEndings("\n"), new UTF8Encoding(false));
-            var psi = new ProcessStartInfo("/bin/bash") { UseShellExecute = false };
-            psi.ArgumentList.Add(shPath);
-            Process.Start(psi);
-            Environment.Exit(0);
         }
     }
 }

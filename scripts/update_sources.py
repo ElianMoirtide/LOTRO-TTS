@@ -7,11 +7,12 @@ Supports ETags for conditional downloads to save bandwidth and time.
 """
 
 import argparse
+from http.client import IncompleteRead
 import json
 import logging
-import os
+import tempfile
 import sys
-import threading
+import xml.etree.ElementTree as ET
 import time
 import urllib.error
 import urllib.request
@@ -170,13 +171,30 @@ def format_bytes(num_bytes: int) -> str:
 
 
 def download_file(url: str, target_path: Path, cached_etag: str | None, force: bool = False, is_parallel: bool = False, optional: bool = False) -> tuple[bool, str | None]:
-    """
-    Downloads a single file with progress reporting and atomic temporary file.
-    Returns: (was_updated: bool, new_etag: str | None)
-    """
+    """Retry transient failures without replacing a working local file."""
     target_path.parent.mkdir(parents=True, exist_ok=True)
-    temp_path = target_path.with_suffix(".tmp")
+    for attempt in range(3):
+        try:
+            with tempfile.TemporaryDirectory(dir=target_path.parent, prefix=".download-") as work:
+                return _download_once(url, target_path, Path(work) / target_path.name,
+                                      cached_etag, force, is_parallel)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 304 and target_path.is_file() and cached_etag and not force:
+                return False, cached_etag
+            if exc.code == 404 and optional:
+                logger.info("Skipping unpublished optional file %s", target_path.name)
+                return False, None
+            if attempt == 2 or (exc.code < 500 and exc.code not in (408, 429)):
+                raise
+            logger.warning("Retrying %s after HTTP %d", target_path.name, exc.code)
+        except (OSError, ValueError, ET.ParseError, IncompleteRead) as exc:
+            if attempt == 2:
+                raise
+            logger.warning("Retrying %s after %s", target_path.name, exc)
+        time.sleep(2 ** attempt)
 
+
+def _download_once(url, target_path, temp_path, cached_etag, force, is_parallel):
     headers = {
         "User-Agent": "LOTRO-TTS-Updater"
     }
@@ -187,73 +205,81 @@ def download_file(url: str, target_path: Path, cached_etag: str | None, force: b
 
     req = urllib.request.Request(url, headers=headers)
 
-    try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            # 200 OK -> New file to download
-            etag = resp.headers.get("ETag")
-            total_size = resp.headers.get("Content-Length")
-            total_bytes = int(total_size) if total_size and total_size.isdigit() else 0
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        # 200 OK -> New file to download
+        etag = resp.headers.get("ETag")
+        total_size = resp.headers.get("Content-Length")
+        total_bytes = int(total_size) if total_size and total_size.isdigit() else 0
 
-            downloaded_bytes = 0
-            chunk_size = 128 * 1024  # 128 KB
-            start_time = time.time()
-            last_print = start_time
+        downloaded_bytes = 0
+        chunk_size = 128 * 1024  # 128 KB
+        start_time = time.time()
+        last_print = start_time
 
-            size_str = format_bytes(total_bytes) if total_bytes else "unknown size"
-            if not is_parallel:
-                print(f"  Downloading {target_path.name} ({size_str})")
-            else:
-                logger.info(f"  Downloading {target_path.name} ({size_str})")
-
-            with open(temp_path, "wb") as f_out:
-                while True:
-                    chunk = resp.read(chunk_size)
-                    if not chunk:
-                        break
-                    f_out.write(chunk)
-                    downloaded_bytes += len(chunk)
-
-                    now = time.time()
-                    if not is_parallel and total_bytes and (now - last_print >= 0.5 or downloaded_bytes == total_bytes):
-                        last_print = now
-                        pct = (downloaded_bytes / total_bytes) * 100
-                        speed = downloaded_bytes / max(0.001, (now - start_time))
-                        speed_str = f"{format_bytes(int(speed))}/s"
-                        print(f"\r    [{pct:5.1f}%] {format_bytes(downloaded_bytes)} / {format_bytes(total_bytes)} ({speed_str})", end="", flush=True)
-
-            if not is_parallel and total_bytes:
-                print()  # Newline after progress bar
-
-            # Atomic replace
-            if target_path.exists():
-                target_path.unlink()
-            temp_path.replace(target_path)
-
-            elapsed = max(0.01, time.time() - start_time)
-            avg_speed = format_bytes(int(downloaded_bytes / elapsed))
-            logger.info(f"  Saved {target_path.name} ({format_bytes(downloaded_bytes)}) in {elapsed:.1f}s ({avg_speed}/s)")
-            return True, etag
-
-    except urllib.error.HTTPError as e:
-        if e.code == 304:
-            logger.info(f"  {target_path.name} is already up to date (HTTP 304 Not Modified).")
-            return False, cached_etag
-        elif e.code == 404 and optional:
-            logger.info(f"  Skipping optional metadata {target_path.name} (not published for this locale).")
-            return False, None
+        size_str = format_bytes(total_bytes) if total_bytes else "unknown size"
+        if not is_parallel:
+            print(f"  Downloading {target_path.name} ({size_str})")
         else:
-            logger.error(f"  HTTP error downloading {target_path.name}: {e.code} {e.reason}")
-            if temp_path.exists():
-                temp_path.unlink()
-            return False, None
-    except Exception as e:
-        logger.error(f"  Error downloading {target_path.name}: {e}")
-        if temp_path.exists():
-            temp_path.unlink()
-        return False, None
+            logger.info(f"  Downloading {target_path.name} ({size_str})")
+
+        with open(temp_path, "wb") as f_out:
+            while True:
+                chunk = resp.read(chunk_size)
+                if not chunk:
+                    break
+                f_out.write(chunk)
+                downloaded_bytes += len(chunk)
+
+                now = time.time()
+                if not is_parallel and total_bytes and (now - last_print >= 0.5 or downloaded_bytes == total_bytes):
+                    last_print = now
+                    pct = (downloaded_bytes / total_bytes) * 100
+                    speed = downloaded_bytes / max(0.001, (now - start_time))
+                    speed_str = f"{format_bytes(int(speed))}/s"
+                    print(f"\r    [{pct:5.1f}%] {format_bytes(downloaded_bytes)} / {format_bytes(total_bytes)} ({speed_str})", end="", flush=True)
+
+        if not is_parallel and total_bytes:
+            print()  # Newline after progress bar
+
+        if not downloaded_bytes or (total_bytes and downloaded_bytes != total_bytes):
+            raise ValueError(f"Incomplete download of {target_path.name}")
+        if target_path.suffix == ".xml":
+            # Validate the entire stream before replacing the cached source.
+            if target_path.stem.startswith(("npc_", "quests_")):
+                for _ in localized_labels(temp_path, target_path.stem.split("_")[-1]):
+                    pass
+            else:
+                for _, element in ET.iterparse(temp_path):
+                    element.clear()
+        elif target_path.suffix == ".json":
+            with temp_path.open(encoding="utf-8") as source:
+                if not isinstance(json.load(source), dict):
+                    raise ValueError(f"Expected a JSON object in {target_path.name}")
+        temp_path.replace(target_path)
+
+        elapsed = max(0.01, time.time() - start_time)
+        avg_speed = format_bytes(int(downloaded_bytes / elapsed))
+        logger.info(f"  Saved {target_path.name} ({format_bytes(downloaded_bytes)}) in {elapsed:.1f}s ({avg_speed}/s)")
+        return True, etag
 
 
-def update_all(src_dir: Path, force: bool = False, generate_db: bool = False, workers: int = 5, app_version: str | None = None):
+def localized_labels(path: Path, language: str):
+    """Validate both cached and downloaded translations while streaming the XML."""
+    has_labels = False
+    for _, element in ET.iterparse(path):
+        if element.tag == "label":
+            if element.get("value"):
+                has_labels = True
+            yield element
+        elif element.tag == "labels" and element.get("locale") != language:
+            raise ValueError(f"Wrong language in {path.name}, expected {language}")
+        element.clear()
+    if not has_labels:
+        raise ValueError(f"No translations in {path.name}")
+
+
+def update_all(src_dir: Path, force: bool = False, generate_db: bool = False, workers: int = 5,
+               app_version: str | None = None, only: set[str] | None = None):
     """Updates all source XML & JSON data files in parallel using a thread pool."""
     start_time = time.time()
     base_dir = src_dir.parent
@@ -263,10 +289,10 @@ def update_all(src_dir: Path, force: bool = False, generate_db: bool = False, wo
 
     cache_file = src_dir / ".etags.json"
     etags = load_etags(cache_file)
-    etags_lock = threading.Lock()
-
+    sources = [item for item in SOURCES if only is None or item["name"] in only]
+    failures = []
     updated_count = 0
-    total_files = len(SOURCES)
+    total_files = len(sources)
 
     def etag_key_for(item: dict) -> str:
         rel = item["rel_path"]
@@ -282,8 +308,7 @@ def update_all(src_dir: Path, force: bool = False, generate_db: bool = False, wo
         target_root = base_dir if item.get("root") == "base" else src_dir
         target = target_root / item["rel_path"]
         url = item["url"]
-        with etags_lock:
-            cached_etag = get_cached_etag(item)
+        cached_etag = get_cached_etag(item)
 
         logger.info(f"[{idx}/{total_files}] Checking {name}")
         was_updated, new_etag = download_file(
@@ -294,36 +319,35 @@ def update_all(src_dir: Path, force: bool = False, generate_db: bool = False, wo
     with ThreadPoolExecutor(max_workers=max(1, workers)) as executor:
         future_to_item = {
             executor.submit(process_source, idx, item): item
-            for idx, item in enumerate(SOURCES, start=1)
+            for idx, item in enumerate(sources, start=1)
         }
         for future in as_completed(future_to_item):
             try:
                 item, was_updated, new_etag = future.result()
                 if new_etag:
-                    with etags_lock:
-                        etags[etag_key_for(item)] = new_etag
+                    etags[etag_key_for(item)] = new_etag
                 if was_updated:
                     updated_count += 1
             except Exception as e:
                 item = future_to_item[future]
-                logger.error(f"Error updating {item['name']}: {e}")
+                if item.get("optional"):
+                    logger.warning("Optional file %s unavailable: %s", item["name"], e)
+                else:
+                    failures.append(item["name"])
+                    logger.error("Error updating %s: %s", item["name"], e)
 
     save_etags(cache_file, etags)
+    if failures:
+        raise RuntimeError("Could not update required files: " + ", ".join(sorted(failures)))
 
     elapsed = time.time() - start_time
     logger.info(f"Update completed in {elapsed:.1f}s. {updated_count}/{total_files} file(s) updated.")
 
-    if generate_db or updated_count > 0:
-        if generate_db:
-            logger.info("Automatically regenerating SQLite database")
-            # Import and call generate_db directly if present
-            try:
-                scripts_dir = Path(__file__).resolve().parent
-                sys.path.insert(0, str(scripts_dir))
-                import generate_db as gen_module
-                gen_module.generate_database(src_dir, base_dir / "data" / "lotro.db", app_version=app_version)
-            except Exception as e:
-                logger.error(f"Failed to automatically regenerate database: {e}")
+    if generate_db:
+        logger.info("Automatically regenerating SQLite database")
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import generate_db as gen_module
+        gen_module.generate_database(src_dir, base_dir / "data" / "lotro.db", app_version=app_version)
 
 
 def main():
@@ -364,7 +388,12 @@ def main():
     )
 
     args = parser.parse_args()
-    update_all(args.src, force=args.force, generate_db=args.generate_db, workers=args.workers, app_version=args.app_version)
+    try:
+        update_all(args.src, force=args.force, generate_db=args.generate_db,
+                   workers=args.workers, app_version=args.app_version)
+    except Exception as exc:
+        logger.error("Data update failed: %s", exc)
+        sys.exit(1)
 
 
 if __name__ == "__main__":
