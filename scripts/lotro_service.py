@@ -64,7 +64,7 @@ if sys.platform.startswith("win") and hasattr(os, "add_dll_directory"):
                 pass
 
 from screen_reader import LotroScreenReader, PlayerInfo
-from tts_speaker import LotroSpeaker, normalize_engine
+from tts_speaker import LotroSpeaker, SharedVoice, normalize_engine
 from translator import LotroTranslator
 
 logging.basicConfig(
@@ -546,8 +546,8 @@ class LotroPipelineService:
         self._ocr_lock = threading.Lock()
         self._last_trigger_ts = 0.0
         self._dialogue_queue: queue.Queue = queue.Queue(maxsize=10)
-        self._last_dialogue: Optional[tuple[str, str, str]] = None
-        self._dialogue_meta_by_key: Dict[tuple[str, str, str], Dict[str, Any]] = {}
+        self._last_dialogue: Optional[tuple[str, str | SharedVoice, str]] = None
+        self._dialogue_meta_by_key: Dict[tuple[str, str | SharedVoice, str], Dict[str, Any]] = {}
         cfg_file = base_dir / "config.json"
         try:
             self._live_cfg_mtime = cfg_file.stat().st_mtime if cfg_file.exists() else None
@@ -594,6 +594,7 @@ class LotroPipelineService:
         self._last_activity_ts = time.monotonic()
         self._current_zone_lock = threading.Lock()
         self._current_zone_info: Optional[Dict[str, Any]] = None
+        self._zone_count_cache = None
         self._completed_pregen_sigs: set[tuple] = set()
 
         self._preview_condition = threading.Condition()
@@ -1209,7 +1210,9 @@ class LotroPipelineService:
             ]
         self._emit_overlay("queue", items=items)
 
-    def _resolve_npc_overlay_meta(self, speaker_target: str) -> tuple[str, Optional[int], str]:
+    def _resolve_npc_overlay_meta(self, speaker_target: str | SharedVoice) -> tuple[str, Optional[int], str]:
+        if isinstance(speaker_target, SharedVoice):
+            return "Shared voice", None, speaker_target.category
         if not speaker_target or speaker_target == "narrator":
             return "Narrator", None, "narrator"
         fallback_id = int(speaker_target) if speaker_target.isdigit() else None
@@ -1252,15 +1255,23 @@ class LotroPipelineService:
             if not row or row[0] is None:
                 return
             cat_id, zone_name, region_name, pack_id = int(row[0]), str(row[1] or ""), str(row[2] or ""), str(row[3] or "")
-            total_lines = conn.execute(
-                """
-                SELECT COUNT(*)
-                FROM Quest_Texts qt
-                JOIN Quests q ON q.id = qt.quest_id
-                WHERE q.category_id = ? AND qt.text_type IN ('bestower', 'dialog')
-                """,
-                (cat_id,),
-            ).fetchone()[0]
+            # The speaker replaces the read-only connection when lotro.db changes.
+            previous = self._zone_count_cache
+            if previous and previous[:2] == (conn, cat_id):
+                total_lines = previous[2]
+            else:
+                # Keep the indexed category lookup first. SQLite otherwise scans
+                # every bestower/dialog row before applying the zone filter.
+                total_lines = conn.execute(
+                    """
+                    SELECT COUNT(*)
+                    FROM Quests q
+                    CROSS JOIN Quest_Texts qt ON qt.quest_id = q.id
+                    WHERE q.category_id = ? AND qt.text_type IN ('bestower', 'dialog')
+                    """,
+                    (cat_id,),
+                ).fetchone()[0]
+                self._zone_count_cache = (conn, cat_id, total_lines)
             with self._current_zone_lock:
                 prev = self._current_zone_info
                 changed = (prev is None) or (prev.get("category_id") != cat_id) or (prev.get("npc_id") != npc_id)
@@ -1594,7 +1605,7 @@ class LotroPipelineService:
         expected_gen: Optional[int] = None,
         expected_epoch: Optional[int] = None,
         expected_item_id: Optional[int] = None,
-    ) -> Optional[tuple[str, str, str]]:
+    ) -> Optional[tuple[str, str | SharedVoice, str]]:
         """Runs OCR, lotro.db resolution, and optional translation on a captured screenshot."""
         if self._is_canceled(expected_gen, expected_epoch, expected_item_id):
             return None
@@ -1640,11 +1651,16 @@ class LotroPipelineService:
         else:
             logger.warning("No verified DB match. Reading visible OCR text only (%d chars).", len(final_text))
 
-        # Resolve speaker target: DB NPC ID > explicit in-game target > fallback narrator
+        # An unresolved group must never inherit an unrelated in-game target.
+        alternatives = scan_result.get("possible_text_ids")
         matched_npc_id = scan_result.get("npc_id")
         if matched_npc_id:
             speaker_target = str(matched_npc_id)
             logger.info(f"Resolved Quest NPC ID [{matched_npc_id}] directly from lotro.db!")
+        elif alternatives:
+            speaker_target = self.speaker.resolve_shared_voice(scan_result.get("possible_npc_ids"), active_tts_lang)
+        elif scan_result.get("ambiguous"):
+            speaker_target = "narrator"
         elif explicit_target and target_name:
             speaker_target = target_name
             logger.info(f"No DB NPC ID found; using in-game target from plugin log: '{target_name}'")
@@ -1655,13 +1671,21 @@ class LotroPipelineService:
         matched_qid = scan_result.get("quest_id")
         matched_text_id = scan_result.get("quest_text_id")
         db_target_hint = "" if matched_npc_id else target_name
-        direct_text = None
-        if matched_qid and active_tts_lang in ("de", "en", "fr", "es") and active_tts_lang != active_client_lang:
-            lookup_start = time.monotonic()
-            direct_text = self.screen_reader.get_quest_text_by_id(
-                matched_qid, target_npc=db_target_hint, lang=active_tts_lang,
+
+        def localized_text(lang):
+            if alternatives:
+                if not scan_result.get("db_text"):
+                    return None
+                return self.screen_reader.common_translation(alternatives, lang, player_info)
+            return self.screen_reader.get_quest_text_by_id(
+                matched_qid, target_npc=db_target_hint, lang=lang,
                 quest_text_id=matched_text_id, player_info=player_info
             )
+
+        direct_text = None
+        if (matched_qid or alternatives) and active_tts_lang in ("de", "en", "fr", "es") and active_tts_lang != active_client_lang:
+            lookup_start = time.monotonic()
+            direct_text = localized_text(active_tts_lang)
             logger.info("[PERF] Localized quest lookup %.1f ms", (time.monotonic() - lookup_start) * 1000)
             if direct_text:
                 logger.info(f"Using native '{active_tts_lang.upper()}' quest text directly from lotro.db!")
@@ -1681,11 +1705,8 @@ class LotroPipelineService:
                 return None
 
             src_lang = active_client_lang
-            if matched_qid:
-                clean_en_text = self.screen_reader.get_quest_text_by_id(
-                    matched_qid, target_npc=db_target_hint, lang="en",
-                    quest_text_id=matched_text_id, player_info=player_info
-                )
+            if matched_qid or alternatives:
+                clean_en_text = localized_text("en")
                 if clean_en_text:
                     final_text = clean_en_text
                     src_lang = "en"
@@ -1820,7 +1841,7 @@ class LotroPipelineService:
     def _speak_resolved_dialogue(
         self,
         final_text: str,
-        speaker_target: str,
+        speaker_target: str | SharedVoice,
         active_tts_lang: str,
         expected_gen: Optional[int] = None,
         expected_epoch: Optional[int] = None,
@@ -2779,7 +2800,7 @@ def load_or_prompt_config(base_dir: Path, force_prompt: bool = False) -> tuple[s
 
     # Save atomically to config.json so an empty 0 KB file can never be left behind
     try:
-        cfg.update({"version": "v2.0-rc14", "game_lang": game_lang, "tts_lang": tts_lang})
+        cfg.update({"version": "v2.0-rc15", "game_lang": game_lang, "tts_lang": tts_lang})
         payload = json.dumps(cfg, indent=2) + "\n"
         tmp_file = config_file.with_suffix(".json.tmp")
         tmp_file.write_text(payload, encoding="utf-8")

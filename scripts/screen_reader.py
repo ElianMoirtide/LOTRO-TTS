@@ -12,7 +12,7 @@ import sys
 import sqlite3
 import threading
 import time
-from functools import wraps
+from functools import lru_cache, wraps
 import unicodedata
 import zlib
 from array import array
@@ -297,6 +297,82 @@ class _QuestDialogue:
     names: Tuple[str, ...]
 
 
+_OFFER_BUTTONS = {
+    "en": ({"accept", "acceptquest"}, {"decline", "declinequest"}),
+    "de": ({"annehmen", "aufgabeannehmen"}, {"ablehnen"}),
+    "fr": ({"accepter", "accepterlaquete"}, {"refuser", "refuserlaquete"}),
+    "es": ({"aceptar", "aceptarmision", "aceptarlamision"}, {"rechazar", "rechazarlamision"}),
+}
+
+
+def _is_offer(buttons, lang):
+    """Only a pair of clear, adjacent controls identifies an offer."""
+    accept, decline = _OFFER_BUTTONS.get(lang.lower(), ((), ()))
+    controls = [b for b in buttons if b["text"].strip() != "Aa"]
+    if len(controls) != 2 or any(b.get("conf", 0) < .85 for b in controls):
+        return False
+    a, b = sorted(controls, key=lambda c: c["x_min"])
+    height = max(a["h"], b["h"])
+    return (a["norm"] in accept and b["norm"] in decline
+            and abs(a["center_y"] - b["center_y"]) <= height * .6
+            and 0 <= b["x_min"] - a["x_max"] <= height * 8)
+
+
+def _near_prefix(visible, words, i=0, j=0, edits=2):
+    """Bounded word distance. Unseen trailing words never count as edits."""
+    n, m = len(visible), len(words)
+    if n - i > m - j + edits:
+        return False
+    while i < n and j < m and visible[i] == words[j]:
+        i += 1
+        j += 1
+    if i == n or j == m:
+        return n - i <= edits
+    return edits > 0 and (
+        _near_prefix(visible, words, i+1, j+1, edits-1)
+        or _near_prefix(visible, words, i+1, j, edits-1)
+        or _near_prefix(visible, words, i, j+1, edits-1)
+    )
+
+
+def _possible_prefix(visible, words, joined):
+    """Keep rivals within two word edits or one hidden span, including a scrolled start."""
+    n, m = len(visible), len(words)
+    if _near_prefix(visible, words):
+        return "near"
+    if n > m:
+        return None
+    i = 0
+    while i < n and visible[i] == words[i]:
+        i += 1
+    # Word boundaries prevent substring matches inside a longer word.
+    if joined.find(" " + " ".join(visible[i:]) + " ", i + sum(map(len, words[:i]))) >= 0:
+        return "gap"
+    return None
+
+
+def _visible_end(img, lines, objectives, buttons, height):
+    """Confirm space after a complete line, never infer a speaker from whitespace."""
+    if not lines or not objectives or not buttons or any(b.get("conf", 0) < .85 for b in lines):
+        return False
+    last = max(b["y_max"] for b in lines)
+    footer = min(b["y_min"] for b in buttons)
+    left = max(0, int(min(b["x_min"] for b in lines)))
+    right = int(min(b["x_min"] for b in objectives) - height)
+    top, bottom = int(last + height * .35), int(footer - height * 1.5)
+    if right - left < height * 6 or bottom - top < height * 3 or footer >= img.shape[0]:
+        return False
+    # Reject glyphs missed by the recognizer, a bright scroll thumb or an overlay.
+    strip = img[top:bottom, left:right]
+    return bool(strip.size and int(strip.max()) - int(strip.min()) < 95)
+
+
+@lru_cache(maxsize=4096)
+def _dialogue_words(text):
+    words = tuple(_words(text))
+    return words, " " + " ".join(words) + " "
+
+
 def _timed_scan_step(field):
     """Accumulate all attempts, including title rescue and fallback passes."""
     def decorate(method):
@@ -325,11 +401,13 @@ class LotroScreenReader:
         self._ocr_on_cuda = False
         self.cached_window_box: Optional[Tuple[int, int, int, int]] = None
         self.cached_title_strip: Optional[Tuple[int, int, int, int]] = None
+        self._last_crop_ocr = None
         self._db_local = threading.local()
         self._db_sig: Optional[Tuple[int, int]] = None
 
         # Pre-indexed quest titles in RAM for O(1) sub-millisecond matching
         self._quest_index_loaded = False
+        self._dialogues = {}
         self._exact_titles: Dict[str, Dict[str, List[Tuple[int, str]]]] = {
             "de": defaultdict(list),
             "en": defaultdict(list),
@@ -421,6 +499,8 @@ class LotroScreenReader:
             print(f"[LotroScreenReader] Quest index preload notice: {e}", file=sys.stderr)
 
     def _reset_index(self):
+        self._dialogues.clear()
+        self._last_crop_ocr = None
         for index in (self._all_titles, self._exact_titles, self._postings):
             for entries in index.values():
                 entries.clear()
@@ -880,14 +960,18 @@ class LotroScreenReader:
                 break
             for right, top, _, length in bars:
                 width = right - x
-                if not 1.22 * height <= width <= 1.85 * height:
+                if not 1.22 * height <= width <= 2.05 * height:
                     continue
                 if abs(top - y) > height * 0.05 or abs(length - height) > height * 0.12:
                     continue
-                # A central divider must span most of the body, beneath the title.
-                if any(abs(cx - (x + right) / 2) < width * 0.06
-                       and y <= cy <= y + height * 0.24 and height * 0.6 <= ch <= height
-                       for cx, cy, _, ch in bars):
+                # Wide parchments have an off-centre divider and two inset borders.
+                # Require all three to avoid treating unrelated HUD edges as a frame.
+                wide = width > 1.85 * height
+                columns = ((.02, .02), (.63, .035), (.985, .015)) if wide else ((.5, .06),)
+                if all(any(abs(cx - x - width * pos) < width * tolerance
+                           and y + (height * .05 if wide else 0) <= cy <= y + height * .24
+                           and height * .6 <= ch <= height
+                           for cx, cy, _, ch in bars) for pos, tolerance in columns):
                     pad = height * 0.08
                     return (max(0, int((x - pad) / scale)), max(0, int((y - pad) / scale)),
                             min(w, int((right + pad) / scale)), min(h, int((y + height + pad) / scale)))
@@ -936,6 +1020,11 @@ class LotroScreenReader:
                         offset=(cx1, cy1), player_info=player_info,
                         short_crop=end < cy2,
                     )
+                    if end == cy2 and res.pop("_verified_window", False) and not res.get("db_text"):
+                        # The full cached window already contains all visible evidence.
+                        self.cached_title_strip = None
+                        res.pop("_title_strip", None)
+                        return res
                     if res.get("final_text") and (res.get("title") or "").strip() and res.get("db_text"):
                         # Verify that the cropped fast-path actually saw matching dialogue body text.
                         # If the user moved the quest window (e.g., sideways), a stale crop can still
@@ -966,14 +1055,19 @@ class LotroScreenReader:
             frame = self._cpu_dialog_frame(full_screen_img)
             if frame:
                 left, top, right, bottom = frame
-                end = top + (bottom - top) // 2
+                # Keep the footer in wide windows to verify both controls and read
+                # the longer left column in one pass, even with multiple quest givers.
+                wide = right - left > 1.74 * (bottom - top)
+                end = bottom if wide else top + (bottom - top) // 2
                 res = self._scan_array(
                     full_screen_img[top:end, left:right], target_npc=target_npc, lang=lang,
-                    require_anchors=False, cropped_fast_path=True, short_crop=True,
+                    require_anchors=False, cropped_fast_path=True, short_crop=not wide,
                     offset=(left, top), player_info=player_info,
                 )
-                if res.get("db_text") and res.get("final_text"):
-                    self.cached_window_box = res["window_box"] = frame
+                verified = res.pop("_verified_window", False) if wide else bool(res.get("db_text"))
+                if verified and res.get("final_text"):
+                    self.cached_window_box = res["window_box"] if wide else frame
+                    res["window_box"] = self.cached_window_box
                     self.cached_title_strip = res.pop("_title_strip")
                     print(f"[LotroScreenReader] Verified CPU dialog crop: {frame}")
                     return res
@@ -1057,7 +1151,18 @@ class LotroScreenReader:
         # Keep 4K / ultrawide title bars legible on CUDA; cap CPU full-screen detection at 1920px
         # (verified 3.6x faster on CPU with full 4K button/body recall).
         det_max_w = 2560 if (w >= 3000 and self._ocr_on_cuda) else 1920
-        boxes = self._detect_and_recognize(img, max_det_width=det_max_w, filter_cpu_hud=require_anchors)
+        # Reuse only raw OCR boxes for a byte-identical short crop. The player,
+        # language, target and DB evidence are evaluated on every trigger.
+        cached = self._last_crop_ocr
+        self._last_crop_ocr = None
+        pixels = None
+        if short_crop and cropped_fast_path and img.nbytes <= 4 * 1024 * 1024:
+            import numpy as np
+            pixels = (img.shape, img.dtype, np.ascontiguousarray(img).tobytes())
+        if pixels and cached and cached[0] == pixels:
+            boxes = cached[1]
+        else:
+            boxes = self._detect_and_recognize(img, max_det_width=det_max_w, filter_cpu_hud=require_anchors)
         if not boxes:
             return empty_res
 
@@ -1490,19 +1595,24 @@ class LotroScreenReader:
         db_text = None
         q_npc_id = None
         q_text_id = None
+        details = {}
+        offer = not short_crop and bool(local_levels and local_objs) and _is_offer(local_btns, lang)
 
         # Authoritative dialogue matching: Match screen dialog text against quest rows in lotro.db
         if has_db:
             matched_qid, matched_title, matched_db_text, matched_npc_id, matched_text_id = (
                 self._match_title_in_db_with_npc(
-                    final_title, target_npc=target_npc, lang=lang, dialog_text=dialog_text, player_info=player_info
+                    final_title, target_npc=target_npc, lang=lang, dialog_text=dialog_text, player_info=player_info,
+                    offer=offer, details=details, observed_title=clean_title
                 )
             )
             if short_crop and (not matched_db_text or matched_qid != exact[0][0]
                                 or (verified_stage and matched_text_id != verified_stage)
                                 or self._score_dialogue_match(dialog_text, matched_db_text) < 0.65):
                 return empty_res
-            if matched_db_text:
+            if pixels:
+                self._last_crop_ocr = (pixels, boxes)
+            if matched_db_text or details.get("possible_text_ids"):
                 q_id = matched_qid
                 final_title = matched_title or final_title
                 db_text = matched_db_text
@@ -1514,6 +1624,7 @@ class LotroScreenReader:
         # (0ms overhead on normal verified quests).
         needs_title_rescue = (
             not short_crop
+            and not details.get("ambiguous")
             and bool(body_lines)
             and (
                 not db_text
@@ -1536,9 +1647,10 @@ class LotroScreenReader:
             if rescued_title and len(normalize_text_for_matching(rescued_title)) > len(normalize_text_for_matching(final_title)):
                 if has_db:
                     m_qid, m_title, m_db_text, m_npc_id, m_text_id = self._match_title_in_db_with_npc(
-                        rescued_title, target_npc=target_npc, lang=lang, dialog_text=dialog_text, player_info=player_info
+                        rescued_title, target_npc=target_npc, lang=lang, dialog_text=dialog_text,
+                        player_info=player_info, details=details, offer=offer
                     )
-                    if m_db_text:
+                    if m_db_text or details.get("possible_text_ids"):
                         q_id = m_qid
                         final_title = m_title or rescued_title
                         db_text = m_db_text
@@ -1549,6 +1661,19 @@ class LotroScreenReader:
                     if INSTANCE_TITLE_RE.match(final_title):
                         window_type = "instance"
 
+        visible_variant = details.pop("visible_variant", None)
+        if (not db_text and visible_variant and offer and not cropped_fast_path
+                and _visible_end(img, body_lines, local_objs, local_btns, median_h)):
+            # Restore only text already visible, never a hidden continuation.
+            # The longer alternatives still constrain voice and translation.
+            details["visible_complete"] = True
+            dialog_text = visible_variant
+        # A complete window can be verified without inferring the dialogue stage.
+        # Misread controls (e.g. ACCET) must never be treated as proof of an offer.
+        if (cropped_fast_path and not short_crop and local_levels and local_objs and local_btns
+                and (details.get("possible_text_ids") or
+                     (db_text and self._score_dialogue_match(dialog_text, db_text) >= .65))):
+            details["_verified_window"] = True
         if not db_text:
             # A layout-scoring title hint is not a resolved cross-language quest.
             q_id = None
@@ -1585,6 +1710,7 @@ class LotroScreenReader:
         )
 
         return {
+            **details,
             "window_type": window_type,
             "title": final_title,
             "dialog_text": dialog_text,
@@ -1704,6 +1830,7 @@ class LotroScreenReader:
         return None, None
 
     @staticmethod
+    @lru_cache(maxsize=256)
     def _score_dialogue_match(
         ocr_dialog_text: str,
         db_raw_text: str,
@@ -1879,6 +2006,67 @@ class LotroScreenReader:
             print(f"[LotroScreenReader] Dialogue fallback error: {e}", file=sys.stderr)
             return missing
 
+    @staticmethod
+    @lru_cache(maxsize=4096)
+    def _render_candidate(text, lang, player):
+        if "${" not in text:
+            return text.strip()
+        return LotroScreenReader._format_player_placeholders(text, lang, player_info=player)
+
+    def _verified_candidates(self, candidates, dialogue, lang, player, offer, target):
+        """Return plausible rows, () for ordinary matching or None to veto a conflicting match."""
+        words_seen = tuple(_words(dialogue[:1024]))
+        if len(words_seen) < 9:
+            # Short entries (including literal "TBD" placeholders) recur under
+            # different stages. A stage bonus must never break such a tie.
+            if words_seen:
+                short = [(c, _dialogue_words(self._render_candidate(c.text, lang, player))[0]) for c in candidates]
+                matches = [(c, w) for c, w in short if w[:len(words_seen)] == words_seen]
+                if len(matches) > 1 and any(w == words_seen for c, w in matches):
+                    if target and len(words_seen) >= 3 and all(w == words_seen for _, w in matches):
+                        named = [c for c, _ in matches
+                                 if any(normalize_text_for_matching(n) == target for n in c.names)]
+                        if len(named) == 1:
+                            return named
+                    return None
+            return ()
+        visible = words_seen[:-1]  # final word may be clipped
+        prepared = []
+        exact = []
+        for c in candidates:
+            text = self._render_candidate(c.text, lang, player)
+            words, joined = _dialogue_words(text)
+            if words[:len(visible)] == visible:
+                exact.append(c)
+            else:
+                prepared.append((c, words, joined))
+        possible = list(exact)
+        near = []
+        for c, words, joined in prepared:
+            evidence = _possible_prefix(visible, words, joined)
+            if evidence:
+                possible.append(c)
+                if evidence == "near":
+                    near.append(c)
+        if not exact:
+            # Lost lines can rule out a fuzzy winner, never prove a new one.
+            if not possible:
+                return ()
+            if len(visible) < 14 or not near:
+                return None
+            if len(possible) == 1 and self._choose_quest_dialogue(candidates, dialogue, target) != possible[0]:
+                return None
+        if offer:
+            if not any(c.kind == "bestower" for c in (exact or near)):
+                return None
+            if exact:
+                possible = [c for c in possible if c.kind == "bestower"]
+        if target and len(possible) > 1:
+            named = [c for c in possible if any(normalize_text_for_matching(n) == target for n in c.names)]
+            if len(named) == 1 and named[0] in exact:
+                return named
+        return possible
+
     def _choose_quest_dialogue(
         self, candidates: List[_QuestDialogue], dialogue: str, target: str
     ) -> Optional[_QuestDialogue]:
@@ -1911,7 +2099,7 @@ class LotroScreenReader:
 
         # If every visible word matches several rows, their unseen endings
         # cannot distinguish them. A fuzzy score would favor the shortest row.
-        if not complete and len(visible) >= 4:
+        if not complete and len(visible) >= 9:
             # Later wording distinguishes common greetings. Compare visible
             # four-word runs too, even beyond the fuzzy scorer's first 140 chars.
             phrases = set(zip(visible, visible[1:], visible[2:], visible[3:]))
@@ -1949,7 +2137,8 @@ class LotroScreenReader:
     @_timed_scan_step("lookup")
     def _match_title_in_db_with_npc(
         self, title: str, target_npc: str = "", lang: str = "de", dialog_text: str = "",
-        player_info: PlayerInfo = PlayerInfo()
+        player_info: PlayerInfo = PlayerInfo(), *, offer: bool = False, details: Optional[dict] = None,
+        observed_title: Optional[str] = None,
     ) -> Tuple[Optional[int], Optional[str], Optional[str], Optional[int], Optional[str]]:
         """
         Matches a candidate title against the in-memory quest index (~0.1ms)
@@ -2086,6 +2275,11 @@ class LotroScreenReader:
             candidates = []
             norm_target = normalize_text_for_matching(target_npc)
             for qid, raw_t in candidate_matches:
+                key = (qid, raw_t, lang_clean)
+                if key in self._dialogues:
+                    candidates.extend(self._dialogues[key])
+                    continue
+                start = len(candidates)
                 cur.execute(
                     f"""
                     SELECT qt.id, qt.text_type, qt.npc_id, qt.{text_col}, qt.text_en,
@@ -2102,10 +2296,45 @@ class LotroScreenReader:
                         candidates.append(_QuestDialogue(
                             qid, raw_t, tid, kind, npc, localized or english, tuple(n for n in names if n)
                         ))
+                if len(self._dialogues) >= 256:
+                    self._dialogues.clear()
+                self._dialogues[key] = tuple(candidates[start:])
 
-            if sum(c.kind == "bestower" for c in candidates) > 1:
-                selected = self._choose_quest_dialogue(candidates, dialog_text, norm_target)
-                if selected is None:
+            multiple_givers = sum(c.kind == "bestower" for c in candidates) > 1
+            possible = ()
+            if (len(candidates) > 1 and norm_query in self._exact_titles[lang_clean]
+                    and (observed_title is None or normalize_text_for_matching(observed_title) == norm_query)):
+                possible = self._verified_candidates(
+                    candidates, dialog_text, lang_clean, player_info, offer, norm_target
+                )
+                if possible is None:
+                    if details is not None:
+                        details["ambiguous"] = True
+                    return None, None, None, None, None
+            if possible or multiple_givers:
+                if len(possible) > 1:
+                    # Preserve independent evidence for speech, translation and reporting.
+                    # Never use the first row as the identity of a shared line.
+                    texts = {self._render_candidate(c.text, lang_clean, player_info) for c in possible}
+                    npcs = {c.npc_id for c in possible}
+                    quests = {c.quest_id for c in possible}
+                    if details is not None:
+                        details["ambiguous"] = True
+                        details["possible_text_ids"] = tuple(c.text_id for c in possible)
+                        details["possible_npc_ids"] = tuple(sorted(npcs)) if None not in npcs else ()
+                        if offer and len(texts) > 1:
+                            seen = " ".join(dialog_text.split()).casefold()
+                            for text in texts:
+                                if " ".join(text.split()).casefold() == seen:
+                                    details["visible_variant"] = text
+                                    break
+                    return (next(iter(quests)) if len(quests) == 1 else None, title,
+                            next(iter(texts)) if len(texts) == 1 else None,
+                            next(iter(npcs)) if len(npcs) == 1 else None, None)
+                selected = possible[0] if possible else self._choose_quest_dialogue(candidates, dialog_text, norm_target)
+                if selected is None or (offer and selected.kind != "bestower"):
+                    if details is not None and dialog_text:
+                        details["ambiguous"] = True
                     return None, None, None, None, None
             elif candidates:
                 ranked = []
@@ -2141,6 +2370,23 @@ class LotroScreenReader:
             print(f"[LotroScreenReader] DB lookup error: {e}", file=sys.stderr)
 
         return None, None, None, None, None
+
+    def common_translation(self, ids, lang, player_info):
+        """Only use a translation shared by every still-plausible dialogue."""
+        if not ids or lang not in self._exact_titles or len(ids) > 500:
+            return None
+        conn = self._get_db_conn()
+        if conn is None:
+            return None
+        placeholders = ",".join("?" for _ in ids)
+        try:
+            rows = conn.execute(f"SELECT text_{lang} FROM Quest_Texts WHERE id IN ({placeholders})", ids).fetchall()
+        except sqlite3.Error:
+            return None
+        if len(rows) != len(ids) or not all(row[0] for row in rows):
+            return None
+        texts = {self._render_candidate(r[0], lang, player_info) for r in rows}
+        return texts.pop() if len(texts) == 1 else None
 
     def get_quest_text_by_id(
         self, quest_id: int, target_npc: str = "", lang: str = "en", quest_text_id: str = "",

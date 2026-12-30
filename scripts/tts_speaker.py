@@ -17,6 +17,7 @@ import random
 import unicodedata
 import threading
 from pathlib import Path
+from dataclasses import dataclass
 import warnings
 import numpy as np
 import soundfile as sf
@@ -1227,6 +1228,17 @@ def _install_fast_omnivoice_decoder(model, device_str: str) -> str:
     return "fused-split-sdpa" if fused_layers is not None else "packed-cfg"
 
 
+@dataclass(frozen=True)
+class SharedVoice:
+    """A verified template shared by several speakers, without an NPC identity."""
+    lang: str
+    category: str
+    template: tuple[str, Path, str, str]
+
+    def __str__(self):
+        return f"Shared voice ({self.template[0]})"
+
+
 class LotroSpeaker:
     def __init__(
         self,
@@ -1871,6 +1883,30 @@ class LotroSpeaker:
             "gender": "male",
             "voice_id": None,
         }
+
+    def resolve_shared_voice(self, npc_ids, lang):
+        """Check effective localized templates, including user overrides, before reusing a voice."""
+        if not npc_ids or self.narrator_mode or self.tts_engine == "piper":
+            return "narrator"
+        shared = None
+        try:
+            for npc_id in npc_ids:
+                info = self._resolve_npc_details(npc_id)
+                if not npc_id or info["npc_id"] != npc_id or not info["name"]:
+                    return "narrator"
+                template = self.select_voice_template(
+                    info["category"], lang=lang, seed_key=info["name"],
+                    preferred_voice_id=info["voice_id"], is_custom_voice=info.get("is_custom_voice", False)
+                )
+                current = SharedVoice(lang, info["category"], template)
+                if shared is not None and current != shared:
+                    return "narrator"
+                shared = current
+            if shared and shared.template[1].is_file():
+                return shared
+        except (OSError, sqlite3.Error, KeyError, ValueError) as exc:
+            print(f"[WARN] Could not verify a shared voice: {exc}")
+        return "narrator"
 
     def get_npc_info(self, npc_name_or_id):
         """Looks up NPC race, gender, and assigned voice_id from custom overrides and data/lotro.db."""
@@ -2744,6 +2780,11 @@ class LotroSpeaker:
 
         use_narrator_mode = self.narrator_mode if narrator_mode is None else bool(narrator_mode)
         active_narrator_voice = (narrator_voice or self.narrator_voice or "man_male_1").strip()
+        shared = None
+        if isinstance(npc_name_or_category, SharedVoice):
+            if not use_narrator_mode and npc_name_or_category.lang == lang and self.tts_engine != "piper":
+                shared = npc_name_or_category
+            npc_name_or_category = "narrator"
 
         preferred_voice_id = None
         npc_details = None
@@ -2772,10 +2813,14 @@ class LotroSpeaker:
             preferred_voice_id = npc_details["voice_id"]
 
         is_custom_voice = bool(use_narrator_mode or (npc_details and npc_details.get("is_custom_voice")))
-        voice_id, ref_audio, ref_text, ref_lang = self.select_voice_template(
-            category, lang=lang, seed_key=npc_name, preferred_voice_id=preferred_voice_id,
-            is_custom_voice=is_custom_voice
-        )
+        if shared:
+            category, npc_name = shared.category, str(shared)
+            voice_id, ref_audio, ref_text, ref_lang = shared.template
+        else:
+            voice_id, ref_audio, ref_text, ref_lang = self.select_voice_template(
+                category, lang=lang, seed_key=npc_name, preferred_voice_id=preferred_voice_id,
+                is_custom_voice=is_custom_voice
+            )
 
         # Mixed narration: detect on clean display_text so display & TTS chunks always stay 1:1 aligned
         mix_plan = None

@@ -25,7 +25,8 @@ WIP:
 
 - **Local playback**: No cloud subscription is required. All speech synthesis runs locally on your hardware.
 - **Windows and Linux.** The desktop app sets up speech and screen reading, installs the in-game plugin and builds the quest database. It checks for updates on startup, keeps rollback backups and lets you opt into pre-releases.
-- **Full quest text.** The app reads the entire quest dialogue, including text you'd normally have to scroll to see. If several NPCs offer the same quest, it checks the visible dialogue and your selected NPC. If the match is ambiguous, it reads only the visible text. Select the quest giver and try again if the dialogue is cut off.
+- **Full quest text.** The app checks the quest title, visible dialogue and selected NPC. If several entries match, it can still read the full text when they all agree. Otherwise it reads only the visible lines. Select the quest giver and try again if the dialogue is cut off.
+- **Speaker selection.** If the speaker is unclear, the app uses an NPC voice only when every matching entry shares that voice. Otherwise the narrator reads the dialogue.
 - **NPC voices.** Voice cloning uses 190 verified voice profiles in each of German, English and French. Over 2,000 named NPCs have a matching in-game voice. Other NPCs get a consistent voice based on race and gender. You can [customize individual NPCs](#custom-npc-overrides) or choose a single voice in **Narrator Mode**.
 - **Language options.** Read quests from the English, German, French or community-translated Spanish client. Choose the spoken language separately. Italian and Dutch use local translation where supported.
 - **Playback controls.** Adjust volume, reading speed and paragraph pauses. Queue dialogues, replay the last one or lower the game volume while someone is speaking.

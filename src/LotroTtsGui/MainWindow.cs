@@ -24,7 +24,7 @@ namespace LotroTtsGui
     public class MainWindow : Window
     {
         private const int RequiredQuestSchema = 4;
-        public const string AppVersion = "v2.0-rc14";
+        public const string AppVersion = "v2.0-rc15";
 
         private readonly string baseDir;
         private string pythonExe;
