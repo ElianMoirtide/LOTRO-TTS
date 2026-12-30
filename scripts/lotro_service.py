@@ -2800,7 +2800,7 @@ def load_or_prompt_config(base_dir: Path, force_prompt: bool = False) -> tuple[s
 
     # Save atomically to config.json so an empty 0 KB file can never be left behind
     try:
-        cfg.update({"version": "v2.0-rc15", "game_lang": game_lang, "tts_lang": tts_lang})
+        cfg.update({"version": "v2.0", "game_lang": game_lang, "tts_lang": tts_lang})
         payload = json.dumps(cfg, indent=2) + "\n"
         tmp_file = config_file.with_suffix(".json.tmp")
         tmp_file.write_text(payload, encoding="utf-8")

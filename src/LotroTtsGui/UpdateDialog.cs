@@ -7,6 +7,7 @@ using System.Text;
 using System.Threading.Tasks;
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Input;
 using Avalonia.Layout;
 using Avalonia.Media;
@@ -161,6 +162,7 @@ namespace LotroTtsGui
             {
                 Text = "Downloading update...",
                 FontSize = 12,
+                TextWrapping = TextWrapping.Wrap,
                 Foreground = textLight,
                 Margin = new Thickness(0, 0, 0, 4)
             };
@@ -255,19 +257,21 @@ namespace LotroTtsGui
             btnOpenBrowser.IsEnabled = false;
             btnClose.IsEnabled = false;
             pnlProgress.IsVisible = true;
+            lblProgressStatus.Foreground = textLight;
             lblProgressStatus.Text = "Initiating download...";
             progressBar.Value = 0;
 
             string tempDir = Path.Combine(baseDir, "_update_temp");
-            string downloadFile = Path.Combine(tempDir, updateInfo.DownloadFileName);
+            string downloadFile = Path.Combine(tempDir, Path.GetFileName(updateInfo.DownloadFileName));
             string extractDir = Path.Combine(tempDir, "extracted");
 
             try
             {
+                if (OperatingSystem.IsWindows())
+                    File.AppendAllText(Path.Combine(baseDir, "update.log"),
+                        $"[{DateTimeOffset.Now:O}] Downloading {updateInfo.TagName}{Environment.NewLine}");
                 if (Directory.Exists(tempDir))
-                {
-                    try { Directory.Delete(tempDir, true); } catch { }
-                }
+                    Directory.Delete(tempDir, true);
                 Directory.CreateDirectory(tempDir);
 
                 // Download with progress
@@ -294,7 +298,7 @@ namespace LotroTtsGui
                     if (totalBytes.HasValue && totalBytes.Value > 0)
                     {
                         double percent = (double)totalRead / totalBytes.Value * 100.0;
-                        progressBar.Value = percent;
+                        progressBar.Value = percent * .9;
                         long mbRead = totalRead / (1024 * 1024);
                         long mbTotal = totalBytes.Value / (1024 * 1024);
                         lblProgressStatus.Text = $"Downloading update: {mbRead} MB / {mbTotal} MB ({percent:F0}%)";
@@ -320,10 +324,6 @@ namespace LotroTtsGui
                 }
                 else
                 {
-                    if (Directory.Exists(extractDir))
-                    {
-                        try { Directory.Delete(extractDir, true); } catch { }
-                    }
                     ZipFile.ExtractToDirectory(downloadFile, extractDir);
 
                     // Check for single top-level directory (standard GitHub release zipballs)
@@ -335,14 +335,28 @@ namespace LotroTtsGui
                     }
                 }
 
-                lblProgressStatus.Text = "Launching updater & restarting application...";
-                progressBar.Value = 100;
-                await Task.Delay(500);
-
-                LaunchHandoffScript(payloadDir, downloadFile);
+                lblProgressStatus.Text = "Checking the download and starting the updater...";
+                if (OperatingSystem.IsWindows())
+                {
+                    if (Application.Current?.ApplicationLifetime is not IClassicDesktopStyleApplicationLifetime desktop)
+                        throw new InvalidOperationException("The app cannot shut down safely.");
+                    await WindowsUpdate.StartAsync(baseDir, payloadDir, updateInfo.TagName);
+                    desktop.Shutdown();
+                }
+                else
+                {
+                    if (!File.Exists(Path.Combine(payloadDir, "LOTRO-TTS")))
+                        throw new InvalidDataException("This download does not contain the Linux app.");
+                    LaunchLinuxUpdater(payloadDir, downloadFile);
+                }
             }
             catch (Exception ex)
             {
+                if (OperatingSystem.IsWindows())
+                {
+                    try { File.AppendAllText(Path.Combine(baseDir, "update.log"), $"[{DateTimeOffset.Now:O}] {ex}{Environment.NewLine}"); }
+                    catch (Exception logError) { Debug.WriteLine(logError); }
+                }
                 lblProgressStatus.Text = $"Update failed: {ex.Message}";
                 lblProgressStatus.Foreground = redStop;
                 btnAutoUpdate.IsEnabled = true;
@@ -351,78 +365,11 @@ namespace LotroTtsGui
             }
         }
 
-        private void LaunchHandoffScript(string payloadDir, string downloadFile)
+        private void LaunchLinuxUpdater(string payloadDir, string downloadFile)
         {
-            int currentPid = Process.GetCurrentProcess().Id;
-
-            if (OperatingSystem.IsWindows())
-            {
-                string cmdPath = Path.Combine(baseDir, "apply_update.cmd");
-                string script = $@"@echo off
-chcp 65001 >nul
-setlocal enabledelayedexpansion
-title LOTRO-TTS Auto-Updater
-echo ============================================================
-echo                  LOTRO-TTS Auto-Updater
-echo ============================================================
-echo.
-echo Waiting for LOTRO-TTS (PID %1) to close...
-powershell -NoProfile -Command ""try {{ Wait-Process -Id %1 -Timeout 15 }} catch {{}}"" 2>nul
-timeout /t 1 /nobreak >nul
-
-echo.
-echo Applying update to: %2
-echo Source payload:     %3
-echo.
-
-:: 1. If Python runtime update is included in the release payload, update binaries & stdlib
-:: while strictly preserving site-packages (TTS wheels: PyTorch, OmniVoice, CUDA, etc.)
-if exist ""%~3\python\win64"" (
-    echo Updating Python runtime environment (preserving installed TTS packages)...
-    robocopy ""%~3\python\win64"" ""%~2\python\win64"" /E /XD site-packages Scripts share /R:5 /W:1 >nul
-    powershell -NoProfile -Command ""Get-ChildItem '%~2\python\win64\*._pth' -ErrorAction SilentlyContinue | ForEach-Object {{ (Get-Content $_.FullName) -replace '#import site', 'import site' | Set-Content $_.FullName }}"" 2>nul
-)
-
-:: 2. Robocopy files into base directory (excluding runtime, user cache, user db, custom overrides, logs)
-if exist ""%~2\src\npc\npc_races_custom.json"" copy /y ""%~2\src\npc\npc_races_custom.json"" ""%~2\_custom_npc.tmp"" >nul
-if exist ""%~2\data\pronunciation_custom.json"" copy /y ""%~2\data\pronunciation_custom.json"" ""%~2\_custom_pron.tmp"" >nul
-robocopy ""%~3"" ""%~2"" /E /XD python engine models cache logs .git scratch _update_temp /XF config.json lotro.db translation_cache.db *.db-wal *.db-shm *.db-journal npc_races_custom.json pronunciation_custom.json *.log /R:5 /W:1 >nul
-if exist ""%~2\_custom_npc.tmp"" move /y ""%~2\_custom_npc.tmp"" ""%~2\src\npc\npc_races_custom.json"" >nul
-if exist ""%~2\_custom_pron.tmp"" move /y ""%~2\_custom_pron.tmp"" ""%~2\data\pronunciation_custom.json"" >nul
-
-:: If config.json or starter pronunciation_custom.json did not exist in target, copy defaults
-if not exist ""%~2\config.json"" if exist ""%~3\config.json"" copy ""%~3\config.json"" ""%~2\config.json"" >nul
-if not exist ""%~2\data\pronunciation_custom.json"" if exist ""%~3\data\pronunciation_custom.json"" copy ""%~3\data\pronunciation_custom.json"" ""%~2\data\pronunciation_custom.json"" >nul
-
-echo.
-echo Cleaning up temporary update files...
-rmdir /s /q ""%~2\_update_temp"" 2>nul
-if exist ""%~4"" del /f /q ""%~4"" 2>nul
-
-echo.
-echo ============================================================
-echo           Update applied successfully! Restarting...
-echo ============================================================
-timeout /t 2 /nobreak >nul
-start """" ""%~2\LOTRO-TTS.exe""
-del ""%~f0"" & exit
-";
-                File.WriteAllText(cmdPath, script, Encoding.UTF8);
-
-                var psi = new ProcessStartInfo
-                {
-                    FileName = "cmd.exe",
-                    Arguments = $"/c \"\"{cmdPath}\" {currentPid} \"{baseDir}\" \"{payloadDir}\" \"{downloadFile}\"\"",
-                    UseShellExecute = true,
-                    WindowStyle = ProcessWindowStyle.Normal
-                };
-                Process.Start(psi);
-                Environment.Exit(0);
-            }
-            else
-            {
-                string shPath = Path.Combine(baseDir, "apply_update.sh");
-                string script = $@"#!/usr/bin/env bash
+            int currentPid = Environment.ProcessId;
+            string shPath = Path.Combine(baseDir, "apply_update.sh");
+            string script = $@"#!/usr/bin/env bash
 PID={currentPid}
 BASE_DIR=""{baseDir}""
 PAYLOAD_DIR=""{payloadDir}""
@@ -485,23 +432,11 @@ sleep 1
 nohup ""$BASE_DIR/LOTRO-TTS"" >/dev/null 2>&1 &
 rm -- ""$0""
 ";
-                File.WriteAllText(shPath, script, new UTF8Encoding(false));
-
-                try
-                {
-                    Process.Start("chmod", $"+x \"{shPath}\"");
-                }
-                catch { }
-
-                var psi = new ProcessStartInfo
-                {
-                    FileName = "/bin/bash",
-                    Arguments = $"\"{shPath}\"",
-                    UseShellExecute = false
-                };
-                Process.Start(psi);
-                Environment.Exit(0);
-            }
+            File.WriteAllText(shPath, script.ReplaceLineEndings("\n"), new UTF8Encoding(false));
+            var psi = new ProcessStartInfo("/bin/bash") { UseShellExecute = false };
+            psi.ArgumentList.Add(shPath);
+            Process.Start(psi);
+            Environment.Exit(0);
         }
     }
 }

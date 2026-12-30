@@ -139,8 +139,15 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          # Older clients display this text before offering their broken updater.
+          notice="A one-time clean install is required for v2.0. Skip 'Download & Install Update' and choose 'Open in Browser'. Download the Windows or Linux ZIP from Assets, extract it into a new, empty folder and run setup again. Keep your old folder until v2.0 works. Future updates can use the built-in updater."
+          notes="Automated release packages for ${TAG}."
           echo "Checking release for tag: ${TAG}..."
-          if gh release view "${TAG}" >/dev/null 2>&1; then
+          if gh release view "${TAG}" --json body --jq '.body // ""' > "$RUNNER_TEMP/release-body.md"; then
+            if [ "$TAG" = "v2.0" ] && ! grep -Fq 'A one-time clean install is required for v2.0.' "$RUNNER_TEMP/release-body.md"; then
+              { printf '%s\n\n' "$notice"; cat "$RUNNER_TEMP/release-body.md"; } > "$RUNNER_TEMP/v2-notes.md"
+              gh release edit "$TAG" --notes-file "$RUNNER_TEMP/v2-notes.md"
+            fi
             echo "Release '${TAG}' found. Uploading release assets..."
             gh release upload "${TAG}" \
               dist/LOTRO-TTS-${TAG}-Windows-x64.zip \
@@ -148,9 +155,12 @@ jobs:
               --clobber
           else
             echo "Release '${TAG}' does not exist on GitHub yet. Creating release '${TAG}'..."
+            if [ "$TAG" = "v2.0" ]; then
+              notes="$notice"
+            fi
             gh release create "${TAG}" \
               dist/LOTRO-TTS-${TAG}-Windows-x64.zip \
               dist/LOTRO-TTS-${TAG}-Linux-x64.zip \
               --title "LOTRO-TTS ${TAG}" \
-              --notes "Automated release packages for ${TAG}."
+              --notes "$notes"
           fi

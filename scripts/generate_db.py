@@ -25,7 +25,7 @@ from pathlib import Path
 # Bump whenever database schema or voice assignment semantics break compatibility with older DB builds
 # v4 stores every quest giver's dialogue and indexes their localized openings.
 DB_SCHEMA_VERSION = 4
-DEFAULT_APP_VERSION = "v2.0-rc15"
+DEFAULT_APP_VERSION = "v2.0"
 
 # Add scripts directory to sys.path for embedded Python
 scripts_dir = Path(__file__).resolve().parent

@@ -2,6 +2,8 @@
 
 LOTRO-TTS reads quests and instance dialogue aloud in **The Lord of the Rings Online**. Choose a single narrator or give NPCs distinct voices based on recordings from the game.
 
+> **Moving from a pre-release to v2.0 requires a one-time clean install.** Close LOTRO-TTS, [download the v2.0 ZIP for your operating system](https://github.com/ElianMoirtide/LOTRO-TTS/releases/tag/v2.0), extract it into a new, empty folder and run [first-time setup](#first-time-setup) again. Skip the in-app updater for this upgrade. Keep your previous folder until the new installation works. You can use the built-in updater again for later versions.
+
 The app supports **English, German and French** game clients. Depending on your setup, you can listen in those languages or in **Spanish, Italian or Dutch**. Setup and initial model downloads require internet access.
 
 [Hardware and download sizes](#hardware-and-download-sizes) · [First-time setup](#first-time-setup) · [In-game controls](#in-game-controls)
@@ -115,7 +117,9 @@ You can also use **Replay Last** and **Skip / Next** in the app. Change the shor
 
 **Timing.** The console lists screen text recognition (OCR), quest lookup, other scan work and total scan time, including retries. The total excludes screen capture, queue time, translation and speech. A lookup for another language is logged separately. The time from trigger to first audio block includes queue time and excludes audio device latency.
 
-**Database updates.** On the first start after upgrading to RC14, LOTRO-TTS rebuilds older quest databases to include all quest givers. If the setup window opens, choose **Setup / Fix & Start**. The app builds and checks a new copy before replacing the old one. Allow enough disk space for both copies during the rebuild.
+**Windows updates after v2.0.** The updater checks the downloaded version and verifies the installed executable before restarting. If an update fails, check `update.log` in the application folder. The downloaded files remain in `_update_temp` until the next attempt.
+
+**Database updates.** If the setup window opens after an update, choose **Setup / Fix & Start**. The app builds and checks a new copy before replacing the old one. Allow enough disk space for both copies during the rebuild.
 
 ## 🗣️ Pronunciation Dictionary
 
