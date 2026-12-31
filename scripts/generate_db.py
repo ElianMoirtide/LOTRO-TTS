@@ -41,6 +41,147 @@ logging.basicConfig(
 logger = logging.getLogger("LOTRO-TTS-DB")
 
 
+_BARE_PLAYER_RE = re.compile(r"\$\{(?:PLAYER|PLAYERNAME|PLAYER_NAME)\}")
+_ZERO_WIDTH_PLAYERNAME_RE = re.compile(r"(?<!['\"«„])\$\{PLAYERNAME\}(?=['\"\w])")
+_PRECEDING_BARE_TOKEN_RE = re.compile(r"\$\{(?:PLAYER|PLAYERNAME|PLAYER_NAME|RACE|CLASS)\}$")
+_FOLLOWING_BARE_TOKEN_RE = re.compile(r"^,\s*\$\{(?:PLAYER|PLAYERNAME|PLAYER_NAME|RACE|CLASS)\}")
+
+_GAP_COMMA_PUNCT_RE = re.compile(r"(?<=,)([ \t]+)(?=[.,!?;\u00a0](?!\.\.))")
+_GAP_STRICT_FR_RE = re.compile(
+    r"(?<=,)([ \t]+)(?=[.,!?;\u00a0](?!\.\.))"
+    r"|(?<=[\w\}])([ \t]+)(?=,)"
+    r"|(?<=[\w\}])([ \t]+)(?=\.(?!\.\.))"
+    r"|(?<=[\w\}])([ \t]+)(?=\u00a0[!?])"
+)
+_GAP_STRICT_OTHER_RE = re.compile(
+    r"(?<=,)([ \t]+)(?=[.,!?;\u00a0](?!\.\.))"
+    r"|(?<=[\w\}])([ \t]+)(?=,)"
+    r"|(?<=[\w\}])([ \t]+)(?=\.(?!\.\.))"
+    r"|(?<=[\w\}])([ \t]+)(?=[!?])"
+)
+_GAP_QUOTE_INITIAL_RE = re.compile(r"(?:^|\n)'(?=[,!?\u00a0])")
+
+
+def _count_player_tokens(text: str) -> int:
+    """Counts visible player-name placeholders, ignoring zero-width ${PLAYERNAME} grammar anchors."""
+    cleaned = _ZERO_WIDTH_PLAYERNAME_RE.sub("", text)
+    return len(_BARE_PLAYER_RE.findall(cleaned))
+
+
+def _find_placeholder_gaps(
+    text: str, lang: str, *, include_quote_initial: bool = False, vocative_only: bool = False
+) -> list[tuple[int, int]]:
+    """Returns (start, end) spans where LotroCompanion stripped a placeholder to an empty string."""
+    spans: list[tuple[int, int]] = []
+    if vocative_only:
+        regexes = [_GAP_COMMA_PUNCT_RE]
+    else:
+        regexes = [_GAP_STRICT_FR_RE if lang == "fr" else _GAP_STRICT_OTHER_RE]
+    if include_quote_initial:
+        regexes.append(_GAP_QUOTE_INITIAL_RE)
+
+    seen_ends: set[int] = set()
+    for pat in regexes:
+        for m in pat.finditer(text):
+            s, e = m.span()
+            if e in seen_ends:
+                continue
+            # Skip ", \xa0..." unless it is French punctuation (", \xa0!" / ", \xa0?")
+            if s > 0 and text[s - 1] == "," and text[e : e + 1] == "\u00a0":
+                if not re.match(r"\u00a0[!?]", text[e:]):
+                    continue
+            if _PRECEDING_BARE_TOKEN_RE.search(text[:s]):
+                continue
+            if _FOLLOWING_BARE_TOKEN_RE.match(text[e:]):
+                continue
+            seen_ends.add(e)
+            spans.append((s, e))
+
+    spans.sort()
+    return spans
+
+
+def _insert_token_at_gaps(text: str, spans: list[tuple[int, int]], token: str) -> str:
+    result = text
+    for _, e in reversed(spans):
+        result = result[:e] + token + result[e:]
+    return result
+
+
+def _repair_dropped_placeholders(quest_texts_dict: dict[str, tuple]) -> int:
+    """
+    Repairs ${PLAYER}/${RACE}/${CLASS} placeholders that upstream LotroCompanion XML exports
+    stripped to empty strings (e.g. French "'Bonjour ! Vous êtes , n'est-ce pas ?").
+    Uses text_en placeholder counts as ground truth and only fills high-precision structural gaps.
+    """
+    repaired_total = 0
+    for row_id, row in list(quest_texts_dict.items()):
+        t_en, t_de, t_fr, t_es = row[4], row[5], row[6], row[7]
+        texts = {"en": t_en, "de": t_de, "fr": t_fr, "es": t_es}
+        changed = False
+
+        if t_en:
+            en_p = _count_player_tokens(t_en)
+            en_r = t_en.count("${RACE}")
+            en_c = t_en.count("${CLASS}")
+
+            for lang in ("de", "fr", "es"):
+                loc = texts[lang]
+                if not loc:
+                    continue
+                dp = max(0, en_p - _count_player_tokens(loc))
+                dr = max(0, en_r - loc.count("${RACE}"))
+                dc = max(0, en_c - loc.count("${CLASS}"))
+                if dp == 0 and dr == 0 and dc == 0:
+                    continue
+
+                if dp > 0 and dr == 0 and dc == 0:
+                    gaps = _find_placeholder_gaps(loc, lang, include_quote_initial=True)
+                    if 0 < len(gaps) <= dp:
+                        texts[lang] = _insert_token_at_gaps(loc, gaps, "${PLAYER}")
+                        repaired_total += len(gaps)
+                        changed = True
+                elif dp == 0 and dr > 0 and dc == 0:
+                    gaps = _find_placeholder_gaps(loc, lang, include_quote_initial=False)
+                    if 0 < len(gaps) <= dr:
+                        texts[lang] = _insert_token_at_gaps(loc, gaps, "${RACE}")
+                        repaired_total += len(gaps)
+                        changed = True
+                elif dp == 0 and dr == 0 and dc > 0:
+                    gaps = _find_placeholder_gaps(loc, lang, include_quote_initial=False)
+                    if 0 < len(gaps) <= dc:
+                        texts[lang] = _insert_token_at_gaps(loc, gaps, "${CLASS}")
+                        repaired_total += len(gaps)
+                        changed = True
+                elif dp > 0:
+                    voc_gaps = _find_placeholder_gaps(
+                        loc, lang, include_quote_initial=True, vocative_only=True
+                    )
+                    if 0 < len(voc_gaps) <= dp:
+                        texts[lang] = _insert_token_at_gaps(loc, voc_gaps, "${PLAYER}")
+                        repaired_total += len(voc_gaps)
+                        changed = True
+
+        # Repair vocative comma gaps (", ?" / ", !" / ", ." / ", ,") dropped across all languages
+        for lang in LANGUAGES:
+            loc = texts[lang]
+            if not loc:
+                continue
+            voc_gaps = _find_placeholder_gaps(loc, lang, vocative_only=True)
+            if voc_gaps:
+                texts[lang] = _insert_token_at_gaps(loc, voc_gaps, "${PLAYER}")
+                repaired_total += len(voc_gaps)
+                changed = True
+
+        if changed:
+            quest_texts_dict[row_id] = (
+                row[0], row[1], row[2], row[3],
+                texts["en"], texts["de"], texts["fr"], texts["es"],
+                row[8], row[9],
+            )
+    return repaired_total
+
+
 def clean_text(text: str | None) -> str | None:
     """Cleans LOTRO text markup (e.g. \\q for quotes) and normalizes whitespace."""
     if text is None:
@@ -987,6 +1128,10 @@ def _build_database(conn, src_dir, output_db, app_version, meta):
                         order_idx += 1
 
             quest_elem.clear()
+
+    repaired_placeholders = _repair_dropped_placeholders(quest_texts_dict)
+    if repaired_placeholders:
+        logger.info(f"Repaired {repaired_placeholders} dropped upstream player/race/class placeholders")
 
     logger.info(f"Parsed {len(quests_rows)} quests and {len(quest_texts_dict)} texts in {time.time() - t0:.2f}s")
 

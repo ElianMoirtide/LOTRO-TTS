@@ -1891,8 +1891,9 @@ class LotroScreenReader:
         if not db_text or not ocr_text or "${PLAYER" not in db_text:
             return ""
         sentinel = "\x01"
-        sanitized = re.sub(r"\$\{(?!PLAYER)[^}]*\}", sentinel, db_text)
-        parts = re.split(r"\$\{PLAYER[^}]*\}", sanitized)
+        sanitized = re.sub(r"\$\{(?!(?:PLAYER|PLAYERNAME|PLAYER_NAME)\})[^}]*\}", sentinel, db_text)
+        sanitized = re.sub(r"(?<!['\"«„])\$\{PLAYERNAME\}(?=['\"\w])", "", sanitized)
+        parts = re.split(r"\$\{(?:PLAYER|PLAYERNAME|PLAYER_NAME)\}", sanitized)
         if len(parts) < 2:
             return ""
 
@@ -2000,7 +2001,9 @@ class LotroScreenReader:
             if any(score - other[0] < 0.04 and (other[3], other[4]) != (body, npc) for other in matches[1:]):
                 return missing
             name = self._extract_player_name_from_ocr(body, dialogue)
-            formatted = self._format_player_placeholders(body, lang, player_name=name, player_info=player_info)
+            formatted = self._format_player_placeholders(
+                body, lang, player_name=name, player_info=player_info, ocr_text=dialogue
+            )
             return qid, title, formatted, npc, tid
         except sqlite3.Error as e:
             print(f"[LotroScreenReader] Dialogue fallback error: {e}", file=sys.stderr)
@@ -2079,7 +2082,9 @@ class LotroScreenReader:
                 break
             # A character's name can differ by one OCR glyph. It carries no
             # evidence about the speaker, so count only literal opening words.
-            words = _words(candidate.text[:1024].replace("${PLAYER}", " playerplaceholder "))
+            words = _words(
+                re.sub(r"\$\{(?:PLAYER|PLAYERNAME|PLAYER_NAME)\}", " playerplaceholder ", candidate.text[:1024])
+            )
             matched = literal = 0
             for seen, expected in zip(visible, words):
                 if expected != "playerplaceholder":
@@ -2253,7 +2258,9 @@ class LotroScreenReader:
                         best_score = score
                         cand_text = q_text or q_text_en
                         pname = self._extract_player_name_from_ocr(cand_text, dialog_text)
-                        matched_text = self._format_player_placeholders(cand_text, lang_clean, player_name=pname, player_info=player_info)
+                        matched_text = self._format_player_placeholders(
+                            cand_text, lang_clean, player_name=pname, player_info=player_info, ocr_text=dialog_text
+                        )
                         best_q = (qid, raw_t, matched_text, q_npc_id, q_text_id)
 
                 if best_q:
@@ -2364,7 +2371,9 @@ class LotroScreenReader:
                 return None, None, None, None, None
             text = selected.text
             name = self._extract_player_name_from_ocr(text, dialog_text) if dialog_text else ""
-            formatted = self._format_player_placeholders(text, lang_clean, player_name=name, player_info=player_info)
+            formatted = self._format_player_placeholders(
+                text, lang_clean, player_name=name, player_info=player_info, ocr_text=dialog_text
+            )
             return selected.quest_id, selected.title, formatted, selected.npc_id, selected.text_id
         except Exception as e:
             print(f"[LotroScreenReader] DB lookup error: {e}", file=sys.stderr)
@@ -2483,8 +2492,108 @@ class LotroScreenReader:
         return forms[1] if gender == "f" else forms[0]
 
     @staticmethod
+    def _restore_dropped_placeholders_from_ocr(
+        formatted_text: str, ocr_text: str, lang_clean: str, candidates: Tuple[str, ...]
+    ) -> str:
+        """
+        Repairs upstream XML placeholder gaps (e.g. 'Vous êtes , n'est-ce pas' where LotroCompanion
+        dropped ${PLAYER}/${RACE}/${CLASS}) when the live OCR text confirms the missing term.
+        """
+        if not formatted_text or not ocr_text:
+            return formatted_text
+
+        valid_cands = []
+        seen = set()
+        for c in candidates:
+            c_clean = (c or "").strip()
+            c_norm = normalize_text_for_matching(c_clean)
+            if c_clean and c_norm and c_norm not in seen:
+                seen.add(c_norm)
+                valid_cands.append((c_clean, c_norm))
+        if not valid_cands:
+            return formatted_text
+
+        if lang_clean == "fr":
+            gap_re = re.compile(
+                r"(?<=,)([ \t]+)(?=[.,!?;\u00a0](?!\.\.))"
+                r"|(?<=\w)([ \t]+)(?=,)"
+                r"|(?<=\w)([ \t]+)(?=\.(?!\.\.))"
+                r"|(?<=\w)([ \t]+)(?=\u00a0[!?])"
+                r"|(?:^|\n)'(?=[,!?\u00a0])"
+                r"|(?<=[\w:,])([ \t]{2,})(?=[\w\-])"
+            )
+        else:
+            gap_re = re.compile(
+                r"(?<=,)([ \t]+)(?=[.,!?;\u00a0](?!\.\.))"
+                r"|(?<=\w)([ \t]+)(?=,)"
+                r"|(?<=\w)([ \t]+)(?=\.(?!\.\.))"
+                r"|(?<=\w)([ \t]+)(?=[!?])"
+                r"|(?:^|\n)'(?=[,!?\u00a0])"
+                r"|(?<=[\w:,])([ \t]{2,})(?=[\w\-])"
+            )
+
+        matches = list(gap_re.finditer(formatted_text))
+        if not matches:
+            return formatted_text
+
+        ocr_norm = normalize_text_for_matching(ocr_text)
+        if not ocr_norm:
+            return formatted_text
+
+        result = formatted_text
+        for m in reversed(matches):
+            s, e = m.span()
+            left_ctx = normalize_text_for_matching(result[max(0, s - 28):s])[-14:]
+            right_ctx = normalize_text_for_matching(result[e:e + 28])[:14]
+            if (len(left_ctx) < 4 and len(right_ctx) < 4) or (len(left_ctx) + len(right_ctx) < 8):
+                continue
+            if (left_ctx + right_ctx) in ocr_norm:
+                continue
+
+            matched_val = None
+            for cand_raw, cand_norm in valid_cands:
+                start_pos = 0
+                while True:
+                    idx = ocr_norm.find(cand_norm, start_pos)
+                    if idx < 0:
+                        break
+                    start_pos = idx + 1
+                    l_sim = 1.0
+                    if len(left_ctx) >= 4:
+                        ocr_left = ocr_norm[max(0, idx - len(left_ctx) - 2):idx]
+                        ocr_left = ocr_left[-len(left_ctx):]
+                        l_sim = SequenceMatcher(None, left_ctx, ocr_left).ratio() if ocr_left else 0.0
+                    r_sim = 1.0
+                    if len(right_ctx) >= 4:
+                        after_idx = idx + len(cand_norm)
+                        ocr_right = ocr_norm[after_idx:after_idx + len(right_ctx)]
+                        r_sim = SequenceMatcher(None, right_ctx, ocr_right).ratio() if ocr_right else 0.0
+                    both_sides = len(left_ctx) >= 4 and len(right_ctx) >= 4
+                    if (both_sides and l_sim >= 0.72 and r_sim >= 0.72) or (not both_sides and min(l_sim, r_sim) >= 0.85):
+                        matched_val = cand_raw
+                        break
+                if matched_val:
+                    break
+            if not matched_val:
+                continue
+
+            tok = m.group(0)
+            if tok.endswith("'"):
+                result = result[:e] + matched_val + result[e:]
+            elif len(tok) >= 2 and tok.strip() == "":
+                result = result[:s] + " " + matched_val + " " + result[e:]
+            else:
+                result = result[:e] + matched_val + result[e:]
+
+        return result
+
+    @staticmethod
     def _format_player_placeholders(
-        text_candidate: str, lang_clean: str, player_name: str = "", player_info: PlayerInfo = PlayerInfo()
+        text_candidate: str,
+        lang_clean: str,
+        player_name: str = "",
+        player_info: PlayerInfo = PlayerInfo(),
+        ocr_text: str = "",
     ) -> str:
         localized_friend = {"fr": "ami", "es": "amigo", "de": "Freund"}
         name = player_info.name or player_name.strip() or localized_friend.get(lang_clean, "friend")
@@ -2548,11 +2657,22 @@ class LotroScreenReader:
             return options[0].split("[", 1)[0]
 
         text = re.sub(r"\$\{(PLAYERNAME|PLAYER|PLAYER_NAME|CLASS|RACE|\d+):([^}]+)\}", select_variant, text_candidate)
+        # Strip LOTRO zero-width ${PLAYERNAME} grammar anchors glued directly before a quote or letter
+        text = re.sub(r"(?<!['\"«„])\$\{PLAYERNAME\}(?=['\"\w])", "", text)
         fallback_term = localized_friend.get(lang_clean, "friend")
         values = {
             "PLAYER": name,
+            "PLAYERNAME": name,
             "PLAYER_NAME": name,
             "RACE": localized_race or fallback_term,
             "CLASS": localized_class or fallback_term,
         }
-        return re.sub(r"\$\{(PLAYER|PLAYER_NAME|RACE|CLASS)\}", lambda match: values[match[1]], text).strip()
+        formatted = re.sub(r"\$\{(PLAYERNAME|PLAYER|PLAYER_NAME|RACE|CLASS)\}", lambda match: values[match[1]], text).strip()
+        if ocr_text:
+            formatted = LotroScreenReader._restore_dropped_placeholders_from_ocr(
+                formatted,
+                ocr_text,
+                lang_clean,
+                (player_info.name, player_name.strip(), localized_race, localized_class),
+            )
+        return formatted
