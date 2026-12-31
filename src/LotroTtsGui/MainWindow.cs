@@ -126,6 +126,8 @@ namespace LotroTtsGui
 
         private DatabaseStatusInfo? latestDbStatus = null;
         private List<string> remoteDataUpdates = new();
+        private int dataRevision;
+        private const string UpdateDataArgs = "-u \"scripts/update_sources.py\" --generate-db --app-version \"" + AppVersion + "\"";
         private string currentScanId = "";
         private bool previewReady;
         private VoiceReportContext? lastVoiceReportContext = null;
@@ -232,13 +234,15 @@ namespace LotroTtsGui
             AppendLog("Ready. Click 'START LOTRO-TTS' to launch.", textLight);
 
             string dbFile = Path.Combine(baseDir, "data", "lotro.db");
+            int revision = dataRevision;
             _ = Task.Run(() =>
             {
                 var dbStatus = QueryDatabaseStatus(dbFile);
                 bool pluginOutdated = IsPluginUpdateAvailable();
                 Dispatcher.UIThread.Post(() =>
                 {
-                    ApplyDatabaseStatusToUi(dbStatus, logNotice: true);
+                    if (revision == dataRevision)
+                        ApplyDatabaseStatusToUi(dbStatus, logNotice: true);
                     if (pluginOutdated)
                         AppendLog("[NOTICE] Updated LOTRO Lua Plugin detected. Click 'Install LOTRO Plugin' to update your in-game plugin.", amberWarn);
                 });
@@ -2295,11 +2299,16 @@ namespace LotroTtsGui
 
         private async Task RunRemoteDataCheckAsync(bool silent)
         {
+            // The release ZIP omits quest XMLs. First setup synchronizes them together
+            // with the bundled NPC and metadata files before building the database.
+            if (!IsDatabaseReady()) return;
+            int revision = dataRevision;
             try
             {
                 var updates = await UpdateChecker.CheckRemoteDataUpdatesAsync(baseDir);
                 await Dispatcher.UIThread.InvokeAsync(() =>
                 {
+                    if (revision != dataRevision) return;
                     remoteDataUpdates = updates;
                     if (latestDbStatus != null)
                     {
@@ -2429,10 +2438,15 @@ namespace LotroTtsGui
 
                     if (checkDbAsync)
                     {
+                        int revision = dataRevision;
                         _ = Task.Run(() =>
                         {
                             var dbStatus = QueryDatabaseStatus(dbFile);
-                            Dispatcher.UIThread.Post(() => ApplyDatabaseStatusToUi(dbStatus, logNotice: false));
+                            Dispatcher.UIThread.Post(() =>
+                            {
+                                if (revision == dataRevision)
+                                    ApplyDatabaseStatusToUi(dbStatus, logNotice: false);
+                            });
                         });
                     }
                 }
@@ -2873,6 +2887,26 @@ namespace LotroTtsGui
             StartTtsServiceProcess();
         }
 
+        private void OnDataSynchronized()
+        {
+            // Ignore checks started against the previous files, even if they finish later.
+            dataRevision++;
+            remoteDataUpdates.Clear();
+            latestDbStatus = null;
+        }
+
+        private int RunDatabaseSetup(bool updateSources)
+        {
+            bool sync = updateSources || !IsDatabaseReady();
+            AppendLog(sync ? "\n>>> Updating data and building the quest database" :
+                             "\n>>> Building the quest database from local files", goldAccent);
+            int code = RunPythonBlocking(sync ? UpdateDataArgs :
+                $"-u \"scripts/generate_db.py\" --app-version \"{AppVersion}\"");
+            if (sync && code == 0)
+                Dispatcher.UIThread.Post(OnDataSynchronized);
+            return code;
+        }
+
         private void RunSequentialTasksAndStartService(string? setupEngine, string? setupModel, string? setupMode, bool buildDb, bool updateSources = false)
         {
             string setupLang = GetSelectedCode(cmbTtsLang, "de");
@@ -2914,25 +2948,9 @@ namespace LotroTtsGui
                         }
                     }
 
-                    if (updateSources)
+                    if (updateSources || buildDb || !IsDatabaseReady())
                     {
-                        AppendLog("\n>>> Updating Quest & NPC Data Sources + Rebuilding DB...", goldAccent);
-                        int code = RunPythonBlocking($"-u \"scripts/update_sources.py\" --generate-db --app-version \"{AppVersion}\"");
-                        if (code == 0)
-                        {
-                            Dispatcher.UIThread.Post(() => remoteDataUpdates = new List<string>());
-                        }
-                        RefreshSystemStatus();
-                        if (code != 0)
-                        {
-                            AppendLog($"[ERROR] Source data update exited with code {code}", redStop);
-                            return;
-                        }
-                    }
-                    else if (buildDb || !IsDatabaseReady())
-                    {
-                        AppendLog("\n>>> Building SQLite Quest Database (data/lotro.db)...", goldAccent);
-                        int code = RunPythonBlocking($"-u \"scripts/generate_db.py\" --app-version \"{AppVersion}\"");
+                        int code = RunDatabaseSetup(updateSources);
                         RefreshSystemStatus();
                         if (code != 0)
                         {
@@ -3871,10 +3889,7 @@ namespace LotroTtsGui
 
                 int code = RunPythonBlocking($"-u \"scripts/setup_tts.py\" --engine {eng} --model {mod} --mode {mode}" + (eng == "piper" ? $" --lang {setupLang}" : ""));
                 if (code == 0 && !IsDatabaseReady())
-                {
-                    AppendLog("\n>>> Building SQLite Quest Database (data/lotro.db)...", goldAccent);
-                    code = RunPythonBlocking($"-u \"scripts/generate_db.py\" --app-version \"{AppVersion}\"");
-                }
+                    code = RunDatabaseSetup(updateSources: true);
                 Dispatcher.UIThread.Post(() =>
                 {
                     if (code == 0)
@@ -3899,8 +3914,8 @@ namespace LotroTtsGui
         {
             RunBackgroundToolTask(
                 "Updating Quest & NPC Data Sources + Rebuilding DB",
-                $"-u \"scripts/update_sources.py\" --generate-db --app-version \"{AppVersion}\"",
-                onSuccess: () => remoteDataUpdates = new List<string>()
+                UpdateDataArgs,
+                onSuccess: OnDataSynchronized
             );
         }
 

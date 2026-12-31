@@ -80,23 +80,27 @@ def find_file_case_insensitive(parent: Path, filename: str) -> Path:
     return target
 
 
-def ensure_sources_available(src_dir: Path):
-    """Fetch missing inputs once, including all client languages."""
-    def missing():
-        for group in ("npc", "quests"):
-            folder = find_dir_case_insensitive(src_dir, group)
-            for lang in ("", *LANGUAGES):
-                name = f"{group}_{lang}.xml" if lang else f"{group}.xml"
-                if not find_file_case_insensitive(folder, name).is_file():
-                    yield name
+def ensure_sources_available(src_dir: Path, *, download_missing: bool = True):
+    """Use the updater's file list for both setup and standalone builds."""
+    import update_sources
 
-    needed = set(missing())
-    if needed:
-        import update_sources
-        update_sources.update_all(src_dir, only=needed)
-        remaining = sorted(missing())
-        if remaining:
-            raise RuntimeError(f"Missing required sources: {', '.join(remaining)}")
+    def missing():
+        for item in update_sources.SOURCES:
+            rel = item["rel_path"]
+            if rel.suffix != ".xml":
+                continue
+            folder = find_dir_case_insensitive(src_dir, rel.parent.name)
+            path = folder / rel.name if rel.parent.name == "meta" else find_file_case_insensitive(folder, rel.name)
+            if not path.is_file():
+                yield item
+
+    if download_missing:
+        needed = {item["name"] for item in missing()}
+        if needed:
+            update_sources.update_all(src_dir, only=needed)
+    remaining = sorted(item["name"] for item in missing() if not item.get("optional"))
+    if remaining:
+        raise RuntimeError(f"Missing required sources: {', '.join(remaining)}")
 
 
 def missing_languages(conn: sqlite3.Connection) -> list[str]:
@@ -488,14 +492,21 @@ def upgrade_quest_database(db_path: Path, base_dir: Path, *, validate_content: b
     return status
 
 
-def generate_database(src_dir: Path, output_db: Path, app_version: str | None = None):
+def generate_database(src_dir: Path, output_db: Path, app_version: str | None = None, *,
+                      download_missing: bool = True):
     """Main generation logic."""
-    ensure_sources_available(src_dir)
+    from pack_catalog import load_lotro_metadata
+    ensure_sources_available(src_dir, download_missing=download_missing)
+    meta = load_lotro_metadata(find_dir_case_insensitive(src_dir, "meta"))
+    logger.info(
+        f"Loaded LotroCompanion metadata: {len(meta['categories'])} categories, "
+        f"{len(meta['regions'])} regions, {len(meta['webstore'])} store items"
+    )
     output_db.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output_db.parent, prefix=".lotro-build-") as work:
         staging = Path(work) / output_db.name
         with closing(sqlite3.connect(staging)) as conn:
-            _build_database(conn, src_dir, staging, app_version)
+            _build_database(conn, src_dir, staging, app_version, meta)
             if conn.execute("PRAGMA quick_check").fetchone() != ("ok",):
                 raise RuntimeError("New quest database failed integrity check")
         if staging.stat().st_size <= 5 * 1024 * 1024:
@@ -586,10 +597,10 @@ def _backfill_missing_npc_metadata(
     return updated
 
 
-def _build_database(conn, src_dir, output_db, app_version):
+def _build_database(conn, src_dir, output_db, app_version, meta):
     from update_sources import localized_labels
     from assign_voices import load_voice_pools, get_deterministic_voice_id
-    from pack_catalog import PACK_DEFINITIONS, load_lotro_metadata, classify_quest_pack
+    from pack_catalog import PACK_DEFINITIONS, classify_quest_pack
 
     start_time = time.time()
     logger.info("Starting LOTRO-TTS SQLite database generation")
@@ -757,13 +768,6 @@ def _build_database(conn, src_dir, output_db, app_version):
     # -------------------------------------------------------------
     # 4. Parse quests.xml and build Quests, Packs and Quest_Texts
     # -------------------------------------------------------------
-    meta_dir = find_dir_case_insensitive(src_dir, "meta")
-    meta = load_lotro_metadata(meta_dir)
-    logger.info(
-        f"Loaded LotroCompanion metadata: {len(meta['categories'])} categories, "
-        f"{len(meta['regions'])} regions, {len(meta['webstore'])} store items"
-    )
-
     logger.info("Parsing quests.xml")
     t0 = time.time()
     quests_file = find_file_case_insensitive(quests_dir, "quests.xml")

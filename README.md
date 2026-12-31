@@ -77,7 +77,7 @@ LOTRO-TTS works with Steam/Proton, Lutris and Wine, including on Steam Deck. Set
 
 1. On Windows, double-click `LOTRO-TTS.exe`. On Linux, run `./LOTRO-TTS` from the application folder.
 2. Set **Game Client Language** to the language you see in LOTRO. Choose the language you want to hear under **Spoken TTS Voice Language**.
-3. Choose a [speech engine](#hardware-and-download-sizes) and click **START LOTRO-TTS**. Review the download and storage estimates before selecting your hardware. Setup installs the plugin and prepares the quest database.
+3. Choose a [speech engine](#hardware-and-download-sizes) and click **START LOTRO-TTS**. Review the download and storage estimates before selecting your hardware. Setup installs the plugin, downloads quest and NPC data along with category, region and store metadata, then builds the database. Keep your internet connection active until **Quest Database** shows **Ready**.
 4. Enable the plugin in LOTRO's **Plugin Manager** at character selection, or use the chat commands below. If you installed the plugin while the game was running, refresh the plugin list first.
 
 | Game client | Refresh plugin list | Load plugin |
@@ -120,6 +120,8 @@ You can also use **Replay Last** and **Skip / Next** in the app. Change the shor
 **Windows updates after v2.0.** The updater checks the downloaded version and verifies the installed executable before restarting. If an update fails, check `update.log` in the application folder. The downloaded files remain in `_update_temp` until the next attempt.
 
 **Database updates.** If the setup window opens after an update, choose **Setup / Fix & Start**. The app builds and checks a new copy before replacing the old one. Allow enough disk space for both copies during the rebuild.
+
+**Build Quest DB** reuses local XML files and downloads missing ones. **Update Data & DB** also checks for newer versions. If required data is unavailable or invalid, the app keeps your existing database. If a category or region translation is missing, the app uses an English name or a numeric label.
 
 ## 🗣️ Pronunciation Dictionary
 
@@ -174,8 +176,8 @@ Run the scripts from the application folder. Each release ZIP includes only the 
 | --- | --- | --- |
 | Set up speech and screen recognition | `setup_tts.bat` | `setup_tts.sh` |
 | Start the background service | `start_lotro_tts.bat` | `start_lotro_tts.sh` |
-| Build the quest database from local files | `run_generate_db.bat` | `run_generate_db.sh` |
-| Download updated quest data and rebuild the database | `run_update_sources.bat` | `run_update_sources.sh` |
+| Build the quest database and fetch missing XML files | `run_generate_db.bat` | `run_generate_db.sh` |
+| Update quest data, NPCs and metadata and rebuild the database | `run_update_sources.bat` | `run_update_sources.sh` |
 | Fill in missing NPC details from LOTRO Wiki | `run_scrape_races.bat` | `run_scrape_races.sh` |
 | Generate voice cloning samples in `audio_samples/` | `test_speech.bat` | `test_speech.sh` |
 | Generate speech for a zone in advance | `run_pregenerate_zone.bat` | No shell wrapper |
@@ -231,15 +233,15 @@ LOTRO-TTS/
 │   ├── translator.py         # Local dialogue translation
 │   ├── generate_db.py        # Quest database builder
 │   ├── assign_voices.py      # NPC voice assignment
-│   ├── update_sources.py     # Updater for LotroCompanion NPC/Quest XMLs
+│   ├── update_sources.py     # Downloads quest data, NPCs and metadata
 │   ├── scrape_npc_races.py   # Race metadata scraper for lotro-wiki.com
 │   ├── setup_tts.py          # Speech and screen recognition setup
 │   ├── bat/                  # Windows command-line tools
 │   └── sh/                   # Linux command-line tools
 └── src/
-    ├── meta/                 # Quest categories, regions and store metadata
-    ├── npc/                  # Extracted LOTRO NPC XMLs, cached races & npc_races_custom.json
-    ├── quests/               # Extracted LOTRO Quest XMLs (auto-fetched on first run if missing)
+    ├── meta/                 # Category, region and store XML files downloaded during setup
+    ├── npc/                  # Bundled NPC settings and NPC XML files downloaded during setup
+    ├── quests/               # Quest XML files downloaded during setup
     └── plugins/TTS/          # Lua Plugin for the LOTRO client (in-game UI button)
 ```
 

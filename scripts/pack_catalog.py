@@ -5,6 +5,7 @@ Maps all LOTRO QuestCategory IDs, webStoreItemIDs, geographic regions, and quest
 into clean, modular Expansion Packs and Auxiliary Packs.
 """
 
+import logging
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -223,84 +224,85 @@ def _clean_label(text: str | None) -> str:
     return text.replace(r"\q", '"').strip() if text else ""
 
 
+def read_metadata_xml(path: Path) -> ET.Element:
+    """Check the file type and required fields before using or caching metadata."""
+    try:
+        root = ET.parse(path).getroot()
+    except ET.ParseError as exc:
+        raise ValueError(f"Invalid XML in {path.name}: {exc}") from exc
+
+    if path.stem.startswith("labels_"):
+        locale = path.stem.split("_")[1]
+        if root.tag != "labels" or root.get("locale") != locale or not any(
+            el.get("key") and _clean_label(el.get("value")) for el in root.iterfind("label")
+        ):
+            raise ValueError(f"Missing or invalid {locale} translations in {path.name}")
+        return root
+
+    if path.stem in ("QuestCategory", "QuestScope"):
+        if root.tag != "enum" or root.get("name") != path.stem:
+            raise ValueError(f"Expected {path.stem} in {path.name}")
+        tag, fields = "entry", ("code",)
+    else:
+        if root.tag != path.stem:
+            raise ValueError(f"Unexpected root element in {path.name}")
+        tag, fields = {
+            "geoAreas": ("region", ("id", "code")),
+            "webStoreItems": ("webStoreItem", ("id",)),
+            "dungeons": ("dungeon", ("id",)),
+        }[path.stem]
+    rows = root.findall(tag)
+    if not rows or any(
+        not _clean_label(row.get("name")) or not all(row.get(key, "").isdecimal() for key in fields)
+        for row in rows
+    ):
+        raise ValueError(f"Missing or invalid {tag} data in {path.name}")
+    return root
+
+
+def _optional_labels(path: Path) -> dict[str, str]:
+    try:
+        root = read_metadata_xml(path)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as exc:
+        logging.warning("Ignoring optional translations in %s: %s", path.name, exc)
+        return {}
+    return {el.get("key"): _clean_label(el.get("value")) for el in root.iterfind("label") if el.get("key")}
+
+
 def load_lotro_metadata(meta_dir: Path) -> dict:
-    """
-    Loads LotroCompanion metadata XMLs from src/meta/ to resolve category IDs,
-    geographic region IDs, and webStoreItemIDs to localized names.
-    """
-    categories = {}  # cat_id (int) -> {"en": ..., "de": ..., "fr": ..., "es": ...}
-    cat_key_map = {}
-    qcat_file = meta_dir / "QuestCategory.xml"
-    if qcat_file.exists():
-        for elem in ET.parse(qcat_file).getroot():
-            if elem.tag == "entry":
-                code = elem.attrib.get("code", "")
-                if code.isdigit():
-                    cat_key_map[int(code)] = elem.attrib.get("name", "")
+    """Require the base catalogues. Missing translations fall back per entry."""
+    categories = read_metadata_xml(meta_dir / "QuestCategory.xml")
+    areas = read_metadata_xml(meta_dir / "geoAreas.xml")
+    store = read_metadata_xml(meta_dir / "webStoreItems.xml")
+    languages = ("en", "de", "fr", "es")
+    cat_labels = {
+        lang: _optional_labels(meta_dir / f"labels_{lang}_enum-QuestCategory.xml")
+        for lang in languages
+    }
+    geo_labels = {
+        lang: _optional_labels(meta_dir / f"labels_{lang}_geoAreas.xml")
+        for lang in languages
+    }
 
-    cat_labels = {}
-    for lang in ("en", "de", "fr", "es"):
-        lbl_file = meta_dir / f"labels_{lang}_enum-QuestCategory.xml"
-        if lbl_file.exists():
-            cat_labels[lang] = {
-                el.attrib.get("key", ""): _clean_label(el.attrib.get("value"))
-                for el in ET.parse(lbl_file).getroot()
-                if el.tag == "label"
-            }
-        else:
-            cat_labels[lang] = {}
-
-    for cid, key in cat_key_map.items():
-        categories[cid] = {
-            lang: cat_labels[lang].get(key) or cat_labels["en"].get(key) or f"Category {cid}"
-            for lang in ("en", "de", "fr", "es")
-        }
-
-    regions = {}  # region_code (int) -> {"en": ..., "de": ..., "fr": ..., "es": ...}
-    geo_file = meta_dir / "geoAreas.xml"
-    geo_en_by_id = {}
-    reg_id_by_code = {}
-    if geo_file.exists():
-        for el in ET.parse(geo_file).getroot():
-            if el.tag == "region":
-                rid = el.attrib.get("id", "")
-                code = el.attrib.get("code", "")
-                if code.isdigit():
-                    c_int = int(code)
-                    reg_id_by_code[c_int] = rid
-                    geo_en_by_id[rid] = _clean_label(el.attrib.get("name"))
-
-    geo_labels = {}
-    for lang in ("en", "de", "fr", "es"):
-        lbl_file = meta_dir / f"labels_{lang}_geoAreas.xml"
-        if lbl_file.exists():
-            geo_labels[lang] = {
-                el.attrib.get("key", ""): _clean_label(el.attrib.get("value"))
-                for el in ET.parse(lbl_file).getroot()
-                if el.tag == "label"
-            }
-        else:
-            geo_labels[lang] = {}
-
-    for c_int, rid in reg_id_by_code.items():
-        regions[c_int] = {
-            lang: geo_labels[lang].get(rid) or geo_en_by_id.get(rid) or f"Region {c_int}"
-            for lang in ("en", "de", "fr", "es")
-        }
-
-    webstore = {}  # ws_id (int) -> str
-    ws_file = meta_dir / "webStoreItems.xml"
-    if ws_file.exists():
-        for el in ET.parse(ws_file).getroot():
-            if el.tag == "webStoreItem":
-                ws_id = el.attrib.get("id", "")
-                if ws_id.isdigit():
-                    webstore[int(ws_id)] = _clean_label(el.attrib.get("name"))
+    def localized(labels, key, fallback):
+        english = labels["en"].get(key) or fallback
+        return {lang: labels[lang].get(key) or english for lang in languages}
 
     return {
-        "categories": categories,
-        "regions": regions,
-        "webstore": webstore,
+        "categories": {
+            int(el.attrib["code"]): localized(cat_labels, el.attrib["name"], f"Category {el.attrib['code']}")
+            for el in categories.iterfind("entry")
+        },
+        "regions": {
+            int(el.attrib["code"]): localized(geo_labels, el.attrib["id"], _clean_label(el.get("name")))
+            for el in areas.iterfind("region")
+        },
+        "webstore": {
+            int(el.attrib["id"]): _clean_label(el.get("name"))
+            for el in store.iterfind("webStoreItem")
+        },
     }
 
 

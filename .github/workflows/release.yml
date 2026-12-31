@@ -99,8 +99,8 @@ jobs:
             README.md
             data/piper_voices.json data/pronunciation.json data/pronunciation_custom.json
             ':(glob)data/voices/*/voice_index.json' ':(glob)data/voices/*/*/*.ogg'
-            src/.etags.json ':(glob)src/meta/*.xml'
-            ':(glob)src/npc/*.xml' src/npc/npc_races.json src/npc/npc_races_custom.json
+            src/.etags.json
+            src/npc/npc_races.json src/npc/npc_races_custom.json
             src/plugins/TTS/Main.lua src/plugins/TTS/TTS.plugin
             scripts/{assign_voices,generate_db,lotro_service,pack_catalog,pregenerate_zone}.py
             scripts/{omnivoice_audiocpp,piper_backend,qwen3_backend}.py

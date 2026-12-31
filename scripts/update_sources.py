@@ -19,6 +19,13 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
+# The Windows embedded runtime may omit the script directory.
+scripts_dir = str(Path(__file__).resolve().parent)
+if scripts_dir not in sys.path:
+    sys.path.insert(0, scripts_dir)
+
+from pack_catalog import read_metadata_xml
+
 # Configure logging
 logging.basicConfig(
     level=logging.INFO,
@@ -103,7 +110,8 @@ SOURCES = [
     {
         "name": "QuestScope.xml",
         "rel_path": Path("meta") / "QuestScope.xml",
-        "url": "https://github.com/LotroCompanion/lotro-data/raw/refs/heads/master/lore/enums/QuestScope.xml"
+        "url": "https://github.com/LotroCompanion/lotro-data/raw/refs/heads/master/lore/enums/QuestScope.xml",
+        "optional": True,
     },
     {
         "name": "geoAreas.xml",
@@ -129,11 +137,13 @@ for _lang in ("en", "de", "fr", "es"):
             "name": f"labels_{_lang}_geoAreas.xml",
             "rel_path": Path("meta") / f"labels_{_lang}_geoAreas.xml",
             "url": f"https://github.com/LotroCompanion/lotro-data/raw/refs/heads/master/lore/labels/{_lang}/geoAreas.xml",
+            "optional": True,
         },
         {
             "name": f"labels_{_lang}_webStoreItems.xml",
             "rel_path": Path("meta") / f"labels_{_lang}_webStoreItems.xml",
             "url": f"https://github.com/LotroCompanion/lotro-data/raw/refs/heads/master/lore/labels/{_lang}/webStoreItems.xml",
+            "optional": True,
         },
         {
             "name": f"labels_{_lang}_enum-QuestCategory.xml",
@@ -245,7 +255,9 @@ def _download_once(url, target_path, temp_path, cached_etag, force, is_parallel)
             raise ValueError(f"Incomplete download of {target_path.name}")
         if target_path.suffix == ".xml":
             # Validate the entire stream before replacing the cached source.
-            if target_path.stem.startswith(("npc_", "quests_")):
+            if target_path.parent.name == "meta":
+                read_metadata_xml(temp_path)
+            elif target_path.stem.startswith(("npc_", "quests_")):
                 for _ in localized_labels(temp_path, target_path.stem.split("_")[-1]):
                     pass
             else:
@@ -345,9 +357,10 @@ def update_all(src_dir: Path, force: bool = False, generate_db: bool = False, wo
 
     if generate_db:
         logger.info("Automatically regenerating SQLite database")
-        sys.path.insert(0, str(Path(__file__).resolve().parent))
         import generate_db as gen_module
-        gen_module.generate_database(src_dir, base_dir / "data" / "lotro.db", app_version=app_version)
+        # Optional files may be unpublished. Do not retry them a second time in the same setup.
+        gen_module.generate_database(src_dir, base_dir / "data" / "lotro.db",
+                                     app_version=app_version, download_missing=False)
 
 
 def main():
